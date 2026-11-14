@@ -2,3 +2,6 @@
 
 !/report/main.tex
 !/report/main.pdf
+
+/src/gateway/secrets.h
+/src/gateway/test.sh
