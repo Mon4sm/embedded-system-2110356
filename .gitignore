@@ -5,3 +5,5 @@
 
 /src/gateway/secrets.h
 /src/gateway/test.sh
+
+/src/sensor/test.sh
