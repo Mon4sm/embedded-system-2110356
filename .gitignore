@@ -7,3 +7,7 @@
 /src/gateway/test.sh
 
 /src/sensor/test.sh
+
+/src/**/.env
+
+/src/**/__pycache__/
