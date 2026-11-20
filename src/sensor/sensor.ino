@@ -1,117 +1,199 @@
-// Fan Model: Nidec G1238C12B8ZP-C1
+// Fan model: Nidec G1238C12B8ZP-C1
 #include <WiFi.h>
+#include <Wire.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <math.h>
 
-#define NODE_ID 1
+constexpr uint32_t NODE_ID = 1;
+const uint8_t GATEWAY_MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xBC, 0x50};
 
-uint8_t GATEWAY_MAC[6] = {0x80, 0xB5, 0x4E, 0xC1, 0xBC, 0x50};
+constexpr int MPU_SCL = 20;
+constexpr int MPU_SDA = 21;
+constexpr int TEMP_AO = 4;
+constexpr int PWM_PIN = 17;
+constexpr int TACH_PIN = 18;
+constexpr int PWM_MAX = 255;
+constexpr float TACH_PULSES_PER_REV = 4.0f;
+constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
 
-const int pwm_pin = 17;
-const int tach_pin = 18;
-const int pwm_freq = 25000;
-const int pwm_res = 8;
-const float PPR = 4.0;
-const int duty_cycle_max = (1<<pwm_res)-1;
-volatile unsigned long pulse_cnt = 0;
-unsigned long last_time = 0;
-unsigned long long rpm = 0;
-int duty_cycle = duty_cycle_max/2;
+constexpr float SUPPLY_MV = 3300.0f;
+constexpr float DIVIDER_OHMS = 10000.0f;
+constexpr float NTC_OHMS_AT_25C = 10000.0f;
+constexpr float NTC_BETA = 3950.0f;
 
-typedef struct{
+struct Packet {
   uint32_t id;
   float temperature;
   float vibration;
   float rpm;
   int32_t duty_cycle;
-} packet;
+};
 
-packet outgoing;
+portMUX_TYPE tach_lock = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t pulse_count = 0;
+QueueHandle_t send_results = nullptr;
+bool radio_ready = false;
+bool send_pending = false;
+bool i2c_ready = false;
+uint8_t mpu_address = 0;
+uint8_t channel = 1;
+uint8_t first_channel = 1;
+uint8_t last_channel = 11;
+unsigned long last_sample = 0;
+int duty_cycle = PWM_MAX / 2;
 
-void IRAM_ATTR pulse_count(){
-  pulse_cnt++;
+void IRAM_ATTR countPulse(){
+  portENTER_CRITICAL_ISR(&tach_lock);
+  ++pulse_count;
+  portEXIT_CRITICAL_ISR(&tach_lock);
 }
 
-void package_data(){
-  outgoing.id = NODE_ID;
-  outgoing.temperature = 76.76;  // Replace with real stuff later
-  outgoing.vibration = 67.67;    // Replace with real stuff later
-  outgoing.rpm = (float)rpm;
-  outgoing.duty_cycle = (duty_cycle * 100) / duty_cycle_max;
+bool writeMpuRegister(uint8_t address, uint8_t reg, uint8_t value){
+  Wire.beginTransmission(address);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
 }
 
-void receive(const esp_now_recv_info_t *info, const uint8_t *data, int len){
-  if(len != sizeof(packet)){
-    Serial.println("Received packet with unexpected size");
-    return;
+float readVibration(){
+  if(!i2c_ready){
+    return NAN;
   }
-  packet incoming;
-  memcpy(&incoming, data, sizeof(incoming));
-  incoming.duty_cycle = constrain(incoming.duty_cycle, 0, 100);
-  Serial.printf("Gateway command: Set PWM duty cycle = %d\n", incoming.duty_cycle);
-  // implement set later
-  // If connected use "incoming.duty_cycle" if not use default PID in the sensor node to maintain ideal temperature
+  if(!mpu_address){
+    for(uint8_t address = 0x68; address <= 0x69; ++address){
+      if(writeMpuRegister(address, 0x6b, 0x00) &&
+         writeMpuRegister(address, 0x1c, 0x00)){
+        mpu_address = address;
+        break;
+      }
+    }
+    return NAN;
+  }
+
+  Wire.beginTransmission(mpu_address);
+  Wire.write(0x3b);
+  if(Wire.endTransmission(false) != 0 || Wire.requestFrom(mpu_address, 6) != 6){
+    mpu_address = 0;
+    return NAN;
+  }
+  float magnitude_squared = 0.0f;
+  for(int axis = 0; axis < 3; ++axis){
+    const uint16_t high = Wire.read();
+    const uint16_t low = Wire.read();
+    const float acceleration = static_cast<int16_t>((high << 8) | low) / 16384.0f;
+    magnitude_squared += acceleration * acceleration;
+  }
+  return fabsf(sqrtf(magnitude_squared) - 1.0f);
 }
 
-void send(){
-  package_data();
-  esp_err_t result = esp_now_send(GATEWAY_MAC, (uint8_t *)&outgoing, sizeof(outgoing));
-  if(result == ESP_OK){
-    Serial.printf("Packet queued\n");
+float readTemperature(){
+  unsigned millivolts = 0;
+  for(int i = 0; i < 8; ++i){
+    millivolts += analogReadMilliVolts(TEMP_AO);
   }
-  else{
-    Serial.printf("ESP-NOW send error: %d\n", result);
+  const float voltage = millivolts / 8.0f;
+  if(voltage < 20.0f || voltage > 3050.0f){
+    return NAN;
+  }
+  const float resistance = DIVIDER_OHMS * voltage / (SUPPLY_MV - voltage);
+  return 1.0f / (1.0f / 298.15f + logf(resistance / NTC_OHMS_AT_25C) / NTC_BETA) - 273.15f;
+}
+
+void onSend(const esp_now_send_info_t *, esp_now_send_status_t status){
+  xQueueOverwrite(send_results, &status);
+}
+
+void tryNextChannel(){
+  for(uint8_t attempt = first_channel; attempt <= last_channel; ++attempt){
+    channel = channel >= last_channel ? first_channel : channel + 1;
+    if(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK){
+      Serial0.printf("Trying gateway on channel %u\n", channel);
+      return;
+    }
   }
 }
 
 void setup(){
-  Serial.begin(115200);
-  delay(1500);
-  pinMode(tach_pin, INPUT_PULLUP);
-  Serial.println("Before WiFi");
+  Serial0.begin(115200);
+  Serial0.setTimeout(50);
+  i2c_ready = Wire.begin(MPU_SDA, MPU_SCL, 100000);
+  analogSetPinAttenuation(TEMP_AO, ADC_11db);
+  pinMode(TACH_PIN, INPUT_PULLUP);
+  if(ledcAttach(PWM_PIN, 25000, 8)){
+    ledcWrite(PWM_PIN, duty_cycle);
+  }
+  else{
+    Serial0.println("PWM initialization failed");
+  }
+  attachInterrupt(digitalPinToInterrupt(TACH_PIN), countPulse, FALLING);
+  last_sample = millis();
+
   WiFi.mode(WIFI_STA);
-  Serial.println("After WiFi");
-  Serial.printf("Node MAC: %s\n", WiFi.macAddress().c_str());
-  attachInterrupt(digitalPinToInterrupt(tach_pin), pulse_count, FALLING);
-  if(!ledcAttach(pwm_pin, pwm_freq, pwm_res)){
-    Serial.printf("Error: LEDC initialization failed!\n");
+  wifi_country_t country{};
+  if(esp_wifi_get_country(&country) == ESP_OK && country.schan && country.nchan){
+    first_channel = country.schan;
+    last_channel = min(13, country.schan + country.nchan - 1);
   }
-  if(esp_now_init() != ESP_OK){
-    Serial.printf("ESP-NOW init failed\n");
-    //return;
+  channel = first_channel;
+  send_results = xQueueCreate(1, sizeof(esp_now_send_status_t));
+  if(!send_results || esp_now_init() != ESP_OK || esp_now_register_send_cb(onSend) != ESP_OK){
+    Serial0.println("ESP-NOW initialization failed");
+    return;
   }
-  esp_now_register_recv_cb(receive);
-  esp_now_peer_info_t peer = {};
-  memcpy(peer.peer_addr, GATEWAY_MAC, 6);
-  peer.channel = 0;
-  peer.encrypt = false;
-  if(esp_now_add_peer(&peer) != ESP_OK){
-    Serial.printf("Failed to add gateway peer\n");
-    //return;
-  }
-  ledcWrite(pwm_pin, duty_cycle);
+
+  esp_now_peer_info_t peer{};
+  memcpy(peer.peer_addr, GATEWAY_MAC, sizeof(GATEWAY_MAC));
+  peer.ifidx = WIFI_IF_STA;
+  radio_ready = esp_now_add_peer(&peer) == ESP_OK;
+  Serial0.printf("Sensor MAC: %s | ESP-NOW ready: %s\n",
+    WiFi.macAddress().c_str(), radio_ready ? "yes" : "no");
+  esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
 void loop(){
-  if(Serial.available() > 0){
-    String input = Serial.readStringUntil('\n');
+  if(Serial0.available()){
+    String input = Serial0.readStringUntil('\n');
     input.trim();
-    if(input.length() > 0){
-      int val = constrain(input.toInt(), 0, 100);
-      duty_cycle = map(val, 0, 100, 0, duty_cycle_max);
-      Serial.printf("Setting speed to: %d%%\n", val);
-      ledcWrite(pwm_pin, duty_cycle);
+    if(input.length()){
+      const int percent = constrain(input.toInt(), 0, 100);
+      duty_cycle = map(percent, 0, 100, 0, PWM_MAX);
+      ledcWrite(PWM_PIN, duty_cycle);
     }
   }
-  unsigned long current_time = millis();
-  if(current_time - last_time >= 1000){
-    detachInterrupt(digitalPinToInterrupt(tach_pin));
-    unsigned long pulses = pulse_cnt;
-    pulse_cnt = 0;
-    last_time = current_time;
-    attachInterrupt(digitalPinToInterrupt(tach_pin), pulse_count, FALLING);
-    rpm = (pulses*60UL)/PPR;
-    int percentage = (duty_cycle*100)/duty_cycle_max;
-    Serial.printf("PWM Duty: %d%% | Fan Speed: %llu RPM\n", percentage, rpm);
-    send();
+
+  esp_now_send_status_t status;
+  if(send_pending && xQueueReceive(send_results, &status, 0) == pdTRUE){
+    send_pending = false;
+    if(status != ESP_NOW_SEND_SUCCESS){
+      tryNextChannel();
+    }
+  }
+
+  const unsigned long now = millis();
+  const unsigned long elapsed = now - last_sample;
+  if(elapsed < SAMPLE_INTERVAL_MS){
+    delay(5);
+    return;
+  }
+  last_sample = now;
+  portENTER_CRITICAL(&tach_lock);
+  const uint32_t pulses = pulse_count;
+  pulse_count = 0;
+  portEXIT_CRITICAL(&tach_lock);
+
+  const Packet reading{NODE_ID, readTemperature(), readVibration(),
+    pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
+    duty_cycle * 100 / PWM_MAX};
+  Serial0.printf("Temp %.2f C | Vibration %.3f g | RPM %.0f | Duty %ld%%\n",
+    reading.temperature, reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle));
+  if(radio_ready && !send_pending){
+    send_pending = esp_now_send(GATEWAY_MAC,
+      reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == ESP_OK;
+    if(!send_pending){
+      tryNextChannel();
+    }
   }
 }

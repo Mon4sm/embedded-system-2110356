@@ -2,6 +2,7 @@
 #include <esp_now.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <math.h>
 #include <time.h>
 #include <sys/time.h>
 #include <freertos/FreeRTOS.h>
@@ -9,7 +10,7 @@
 #include "secrets.h"
 #include "root_ca.h"
 
-constexpr bool USE_MOCK_DATA = true;
+constexpr bool USE_MOCK_DATA = false;
 constexpr uint32_t MOCK_NODE_ID = UINT32_MAX;
 constexpr unsigned long MOCK_INTERVAL_MS = 5000;
 
@@ -47,15 +48,19 @@ void receive(const esp_now_recv_info_t *info, const uint8_t *data, int len){
 
 int send(const packet& reading, const char* timestamp){
   char json[192];
-  char mock_fields[64] = "";
-  if(USE_MOCK_DATA){
-    snprintf(mock_fields, sizeof(mock_fields), ",\"temperature\":%.2f,\"vibration\":%.2f",
-      reading.temperature, reading.vibration);
+  char temperature[32] = "null";
+  char vibration[32] = "null";
+  if(isfinite(reading.temperature)){
+    snprintf(temperature, sizeof(temperature), "%.2f", reading.temperature);
+  }
+  if(isfinite(reading.vibration)){
+    snprintf(vibration, sizeof(vibration), "%.3f", reading.vibration);
   }
   int length = snprintf(json, sizeof(json),
-    "{\"id\":%lu,\"timestamp\":\"%s\",\"rpm\":%.2f,\"duty_cycle\":%ld%s}",
+    "{\"id\":%lu,\"timestamp\":\"%s\",\"rpm\":%.2f,\"duty_cycle\":%ld,"
+    "\"temperature\":%s,\"vibration\":%s}",
     static_cast<unsigned long>(reading.id), timestamp, reading.rpm,
-    static_cast<long>(reading.duty_cycle), mock_fields);
+    static_cast<long>(reading.duty_cycle), temperature, vibration);
   if(length < 0 || length >= static_cast<int>(sizeof(json))){
     return 0;
   }
@@ -77,18 +82,9 @@ int send(const packet& reading, const char* timestamp){
 void setup(){
   Serial.begin(115200);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("Connecting to Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.printf(".");
-  }
-  Serial.printf("\nConnected!\n");
-  Serial.printf("IP address: %s\n", WiFi.localIP().toString().c_str());
-  Serial.printf("Gateway MAC: %s | Wi-Fi channel: %d\n",
-    WiFi.macAddress().c_str(), WiFi.channel());
-  configTime(0, 0, "pool.ntp.org");
-  Serial.println("Waiting for NTP before uploading readings");
+  Serial.println("Connecting to Wi-Fi");
   if(USE_MOCK_DATA){
     Serial.println("Mock mode: uploading dummy readings every 5 seconds");
     return;
@@ -111,9 +107,25 @@ void setup(){
 }
 
 void loop(){
+  static bool connected = false;
+  static unsigned long last_reconnect = millis();
   if(WiFi.status() != WL_CONNECTED){
+    if(connected){
+      connected = false;
+      Serial.println("Wi-Fi disconnected; waiting to reconnect");
+    }
+    if(millis() - last_reconnect >= 15000){
+      last_reconnect = millis();
+      WiFi.reconnect();
+    }
     delay(250);
     return;
+  }
+  if(!connected){
+    connected = true;
+    Serial.printf("Gateway MAC: %s | Wi-Fi channel: %d | IP: %s\n",
+      WiFi.macAddress().c_str(), WiFi.channel(), WiFi.localIP().toString().c_str());
+    configTime(0, 0, "pool.ntp.org");
   }
 
   QueuedReading incoming{};
