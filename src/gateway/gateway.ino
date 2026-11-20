@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <ArduinoJson.h>
 #include <esp_now.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -10,15 +11,15 @@
 #include "secrets.h"
 #include "root_ca.h"
 
-constexpr bool USE_MOCK_DATA = false;
-constexpr uint32_t MOCK_NODE_ID = UINT32_MAX;
-constexpr unsigned long MOCK_INTERVAL_MS = 5000;
-
 uint8_t SENSOR_MAC[][6] = {
   {0x80, 0xB5, 0x4E, 0xC1, 0xAF, 0x90}
 };
 
+constexpr uint32_t CLUSTER_ID = 1;
+constexpr bool MOCK = false;
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
+
+QueueHandle_t readings = nullptr;
 
 typedef struct{
   uint32_t id;
@@ -28,42 +29,73 @@ typedef struct{
   int32_t duty_cycle;
 } packet;
 
-struct QueuedReading {
-  packet reading;
-  timeval received_at;
-};
+typedef struct{
+  uint32_t cluster_id;
+  uint32_t node_count;
+  packet readings[SENSOR_COUNT];
+  struct timeval received_at;
+  float humidity;
+  float room_temperature;
+  float voltage;
+} telemetry;
 
-QueueHandle_t readings = nullptr;
+telemetry latest = {};
+
+float read_humidity(){
+  // plz implement
+  return NAN;
+}
+
+float read_roomtemp(){
+  // plz implement
+  return NAN;
+}
+
+float read_voltage(){
+  // plz implement
+  return NAN;
+}
+
+void package(telemetry &pkg, const packet &incoming){
+  for(uint32_t i=0;i<pkg.node_count;i++){
+    if(pkg.readings[i].id == incoming.id){
+      pkg.readings[i] = incoming;
+      return;
+    }
+  }
+  if(pkg.node_count < SENSOR_COUNT){
+    pkg.readings[pkg.node_count++] = incoming;
+  }
+}
 
 void receive(const esp_now_recv_info_t *info, const uint8_t *data, int len){
-  if(len != sizeof(packet)){
-    Serial.printf("Received packet with unexpected size: %d bytes\n", len);
+  if(data == nullptr || len != sizeof(packet) || !readings){
     return;
   }
-  QueuedReading incoming{};
-  memcpy(&incoming.reading, data, sizeof(incoming.reading));
-  gettimeofday(&incoming.received_at, nullptr);
+  packet incoming;
+  memcpy(&incoming, data, sizeof(incoming));
   xQueueSend(readings, &incoming, 0);
 }
 
-int send(const packet& reading, const char* timestamp){
-  char json[192];
-  char temperature[32] = "null";
-  char vibration[32] = "null";
-  if(isfinite(reading.temperature)){
-    snprintf(temperature, sizeof(temperature), "%.2f", reading.temperature);
+int send(const telemetry& pkg, const char* timestamp){
+  JsonDocument doc;
+  doc["cluster_id"] = pkg.cluster_id;
+  doc["timestamp"] = timestamp;
+  doc["node_count"] = pkg.node_count;
+  doc["humidity"] = isfinite(pkg.humidity) ? JsonVariant(pkg.humidity) : nullptr;
+  doc["room_temperature"] = isfinite(pkg.room_temperature) ? JsonVariant(pkg.room_temperature) : nullptr;
+  doc["voltage"] = isfinite(pkg.voltage) ? JsonVariant(pkg.voltage) : nullptr;
+  JsonArray array = doc["readings"].to<JsonArray>();
+  for(uint32_t i=0;i<pkg.node_count;i++){
+    JsonObject item = array.add<JsonObject>();
+    item["id"] = pkg.readings[i].id;
+    item["temperature"] = isfinite(pkg.readings[i].temperature) ? JsonVariant(pkg.readings[i].temperature) : nullptr;
+    item["vibration"] = isfinite(pkg.readings[i].vibration) ? JsonVariant(pkg.readings[i].vibration) : nullptr;
+    item["rpm"] = isfinite(pkg.readings[i].rpm) ? JsonVariant(pkg.readings[i].rpm) : nullptr;
+    item["duty_cycle"] = pkg.readings[i].duty_cycle;
   }
-  if(isfinite(reading.vibration)){
-    snprintf(vibration, sizeof(vibration), "%.3f", reading.vibration);
-  }
-  int length = snprintf(json, sizeof(json),
-    "{\"id\":%lu,\"timestamp\":\"%s\",\"rpm\":%.2f,\"duty_cycle\":%ld,"
-    "\"temperature\":%s,\"vibration\":%s}",
-    static_cast<unsigned long>(reading.id), timestamp, reading.rpm,
-    static_cast<long>(reading.duty_cycle), temperature, vibration);
-  if(length < 0 || length >= static_cast<int>(sizeof(json))){
-    return 0;
-  }
+  String json;
+  serializeJson(doc, json);
   WiFiClientSecure tls;
   tls.setCACert(ROOT_CA_PEM);
   HTTPClient http;
@@ -74,24 +106,38 @@ int send(const packet& reading, const char* timestamp){
   http.setTimeout(3000);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + GATEWAY_TOKEN);
-  int status = http.POST(String(json));
+  int status = http.POST(json);
   http.end();
   return status;
 }
 
+bool make_timestamp(const struct timeval& received_at, char* timestamp, size_t size){
+  struct tm utc;
+  if(!gmtime_r(&received_at.tv_sec, &utc) || utc.tm_year < 120){
+    return false;
+  }
+  char sec[20];
+  if(!strftime(sec, sizeof(sec), "%Y-%m-%dT%H:%M:%S", &utc)){
+    return false;
+  }
+  int length = snprintf(timestamp, size, "%s.%06ldZ",sec, static_cast<long>(received_at.tv_usec));
+  return length > 0 && length < static_cast<int>(size);
+}
+
 void setup(){
   Serial.begin(115200);
+  latest.cluster_id = CLUSTER_ID;
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.println("Connecting to Wi-Fi");
-  if(USE_MOCK_DATA){
-    Serial.println("Mock mode: uploading dummy readings every 5 seconds");
+  Serial.printf("Connecting to Wi-Fi\n");
+  if(MOCK){
+    Serial.printf("Mock mode: uploading dummy cluster readings\n");
     return;
   }
-  readings = xQueueCreate(8, sizeof(QueuedReading));
+  readings = xQueueCreate(16, sizeof(packet));
   if(!readings || esp_now_init() != ESP_OK || esp_now_register_recv_cb(receive) != ESP_OK){
-    Serial.println("ESP-NOW receiver initialization failed");
+    Serial.printf("ESP-NOW receiver initialization failed\n");
     return;
   }
   for(size_t i=0;i<SENSOR_COUNT;i++){
@@ -103,16 +149,18 @@ void setup(){
       Serial.printf("Failed to add sensor peer %u\n", (unsigned)i);
     }
   }
-  Serial.println("ESP-NOW receiver ready");
+  Serial.printf("ESP-NOW receiver ready\n");
 }
 
 void loop(){
   static bool connected = false;
   static unsigned long last_reconnect = millis();
+  static unsigned long last_mock = 0;
+  static unsigned sample_number = 0;
   if(WiFi.status() != WL_CONNECTED){
     if(connected){
       connected = false;
-      Serial.println("Wi-Fi disconnected; waiting to reconnect");
+      Serial.printf("Wi-Fi disconnected; waiting to reconnect\n");
     }
     if(millis() - last_reconnect >= 15000){
       last_reconnect = millis();
@@ -123,47 +171,52 @@ void loop(){
   }
   if(!connected){
     connected = true;
-    Serial.printf("Gateway MAC: %s | Wi-Fi channel: %d | IP: %s\n",
-      WiFi.macAddress().c_str(), WiFi.channel(), WiFi.localIP().toString().c_str());
+    Serial.printf("Gateway MAC: %s | Wi-Fi channel: %d | IP: %s\n", WiFi.macAddress().c_str(), WiFi.channel(), WiFi.localIP().toString().c_str());
     configTime(0, 0, "pool.ntp.org");
   }
-
-  QueuedReading incoming{};
-  if(USE_MOCK_DATA){
-    static unsigned long last_attempt = millis() - MOCK_INTERVAL_MS;
-    static unsigned sample_number = 0;
-    const unsigned long now = millis();
-    if(now - last_attempt < MOCK_INTERVAL_MS){
-      delay(50);
-      return;
+  packet incoming;
+  bool updated = false;
+  if(MOCK){
+    if(millis() - last_mock >= 5000){
+      last_mock = millis();
+      const unsigned offset = sample_number++ % 10;
+      for(uint32_t i=0;i<SENSOR_COUNT;i++){
+        packet mock_reading = {
+          i + 1,
+          39.0f + offset * 0.4f + i,
+          0.25f + offset * 0.02f,
+          1100.0f + offset * 25.0f,
+          static_cast<int32_t>(45 + offset)
+        };
+        package(latest, mock_reading);
+      }
+      updated = true;
     }
-    last_attempt = now;
-    const unsigned offset = sample_number++ % 10;
-    incoming.reading = {MOCK_NODE_ID, 39.0f + offset * 0.4f,
-      0.25f + offset * 0.02f, 1100.0f + offset * 25.0f,
-      static_cast<int32_t>(45 + offset)};
-    gettimeofday(&incoming.received_at, nullptr);
   }
-  else if(!readings || xQueueReceive(readings, &incoming, pdMS_TO_TICKS(250)) != pdTRUE){
-    if(!readings){
-      delay(250);
+  else if(readings && xQueueReceive(readings, &incoming, pdMS_TO_TICKS(250)) == pdTRUE){
+    package(latest, incoming);
+    updated = true;
+    while(xQueueReceive(readings, &incoming, 0) == pdTRUE){
+      package(latest, incoming);
     }
+  }
+  if(!updated){
     return;
   }
+  latest.humidity = read_humidity();
+  latest.room_temperature = read_roomtemp();
+  latest.voltage = read_voltage();
+  gettimeofday(&latest.received_at, nullptr);
 
-  struct tm utc;
-  if(!gmtime_r(&incoming.received_at.tv_sec, &utc) || utc.tm_year < 120){
-    Serial.println("Reading skipped: NTP clock not synchronized at reception");
-    return;
-  }
-  char seconds[20];
-  if(!strftime(seconds, sizeof(seconds), "%Y-%m-%dT%H:%M:%S", &utc)){
-    return;
-  }
   char timestamp[28];
-  snprintf(timestamp, sizeof(timestamp), "%s.%06ldZ",
-    seconds, static_cast<long>(incoming.received_at.tv_usec));
-  int status = send(incoming.reading, timestamp);
-  Serial.printf("Node %lu | %s | Upload status: %d\n",
-    static_cast<unsigned long>(incoming.reading.id), timestamp, status);
+  if(!make_timestamp(latest.received_at, timestamp, sizeof(timestamp))){
+    Serial.printf("Reading skipped: NTP clock not synchronized\n");
+    return;
+  }
+
+  int status = send(latest, timestamp);
+  Serial.printf("Cluster %lu | nodes: %lu | %s | Upload status: %d\n",
+    static_cast<unsigned long>(latest.cluster_id),
+    static_cast<unsigned long>(latest.node_count),
+    timestamp, status);
 }
