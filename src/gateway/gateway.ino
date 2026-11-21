@@ -16,7 +16,7 @@ uint8_t SENSOR_MAC[][6] = {
 };
 
 constexpr uint32_t CLUSTER_ID = 1;
-constexpr bool MOCK = false;
+constexpr bool MOCK = true;
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
 
 QueueHandle_t readings = nullptr;
@@ -82,16 +82,16 @@ int send(const telemetry& pkg, const char* timestamp){
   doc["cluster_id"] = pkg.cluster_id;
   doc["timestamp"] = timestamp;
   doc["node_count"] = pkg.node_count;
-  doc["humidity"] = isfinite(pkg.humidity) ? JsonVariant(pkg.humidity) : nullptr;
-  doc["room_temperature"] = isfinite(pkg.room_temperature) ? JsonVariant(pkg.room_temperature) : nullptr;
-  doc["voltage"] = isfinite(pkg.voltage) ? JsonVariant(pkg.voltage) : nullptr;
+  doc["humidity"] = pkg.humidity;
+  doc["room_temperature"] = pkg.room_temperature;
+  doc["voltage"] = pkg.voltage;
   JsonArray array = doc["readings"].to<JsonArray>();
-  for(uint32_t i=0;i<pkg.node_count;i++){
+  for(uint32_t i = 0; i < pkg.node_count; i++){
     JsonObject item = array.add<JsonObject>();
     item["id"] = pkg.readings[i].id;
-    item["temperature"] = isfinite(pkg.readings[i].temperature) ? JsonVariant(pkg.readings[i].temperature) : nullptr;
-    item["vibration"] = isfinite(pkg.readings[i].vibration) ? JsonVariant(pkg.readings[i].vibration) : nullptr;
-    item["rpm"] = isfinite(pkg.readings[i].rpm) ? JsonVariant(pkg.readings[i].rpm) : nullptr;
+    item["temperature"] = pkg.readings[i].temperature;
+    item["vibration"] = pkg.readings[i].vibration;
+    item["rpm"] = pkg.readings[i].rpm;
     item["duty_cycle"] = pkg.readings[i].duty_cycle;
   }
   String json;
@@ -126,6 +126,7 @@ bool make_timestamp(const struct timeval& received_at, char* timestamp, size_t s
 
 void setup(){
   Serial.begin(115200);
+  Serial.println("setup started");
   latest.cluster_id = CLUSTER_ID;
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
