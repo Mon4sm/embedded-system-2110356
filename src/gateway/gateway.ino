@@ -17,9 +17,12 @@ uint8_t SENSOR_MAC[][6] = {
 
 constexpr uint32_t CLUSTER_ID = 1;
 constexpr bool MOCK = true;
+constexpr uint32_t NODE_TIMEOUT_MS = 60000;
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
 
 QueueHandle_t readings = nullptr;
+uint32_t last_seen[SENSOR_COUNT] = {0};
+bool alive[SENSOR_COUNT] = {0};
 
 typedef struct{
   uint32_t id;
@@ -60,10 +63,14 @@ void package(telemetry &pkg, const packet &incoming){
   for(uint32_t i=0;i<pkg.node_count;i++){
     if(pkg.readings[i].id == incoming.id){
       pkg.readings[i] = incoming;
+      last_seen[i] = millis();
+      alive[i] = true;
       return;
     }
   }
   if(pkg.node_count < SENSOR_COUNT){
+    last_seen[pkg.node_count] = millis();
+    alive[pkg.node_count] = true;
     pkg.readings[pkg.node_count++] = incoming;
   }
 }
@@ -86,13 +93,21 @@ int send(const telemetry& pkg, const char* timestamp){
   doc["room_temperature"] = pkg.room_temperature;
   doc["voltage"] = pkg.voltage;
   JsonArray array = doc["readings"].to<JsonArray>();
-  for(uint32_t i = 0; i < pkg.node_count; i++){
+  for(uint32_t i=0;i<pkg.node_count;i++){
     JsonObject item = array.add<JsonObject>();
+    bool node_alive = alive[i] && (uint32_t)(millis()-last_seen[i]) < NODE_TIMEOUT_MS;
+    alive[i] = node_alive;
     item["id"] = pkg.readings[i].id;
-    item["temperature"] = pkg.readings[i].temperature;
-    item["vibration"] = pkg.readings[i].vibration;
-    item["rpm"] = pkg.readings[i].rpm;
-    item["duty_cycle"] = pkg.readings[i].duty_cycle;
+    item["alive"] = node_alive;
+    item["temperature"] = node_alive ? pkg.readings[i].temperature : NAN;
+    item["vibration"] = node_alive ? pkg.readings[i].vibration : NAN;
+    item["rpm"] = node_alive ? pkg.readings[i].rpm : NAN;
+    if(node_alive){
+      item["duty_cycle"] = pkg.readings[i].duty_cycle;
+    }
+    else{
+      item["duty_cycle"] = nullptr;
+    }
   }
   String json;
   serializeJson(doc, json);
