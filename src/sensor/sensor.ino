@@ -10,19 +10,25 @@
 constexpr uint32_t NODE_ID = 1;
 const uint8_t GATEWAY_MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xBC, 0x50};
 
-constexpr int MPU_SCL = 20;
-constexpr int MPU_SDA = 21;
+constexpr int MPU_SCL = 17;
+constexpr int MPU_SDA = 18;
 constexpr int TEMP_AO = 4;
-constexpr int PWM_PIN = 17;
-constexpr int TACH_PIN = 18;
+constexpr int PWM_PIN = 41;
+constexpr int TACH_PIN = 40;
 constexpr int PWM_MAX = 255;
-constexpr float TACH_PULSES_PER_REV = 4.0f;
+constexpr float TACH_PULSES_PER_REV = 2.0f;   // standard PC/server fan tach
+constexpr uint32_t TACH_MIN_PULSE_US = 1000;   // ignore PWM noise edges (<1 ms apart)
+constexpr int VIBRATION_SAMPLES = 50;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
 
-constexpr float SUPPLY_MV = 3300.0f;
-constexpr float DIVIDER_OHMS = 10000.0f;
-constexpr float NTC_OHMS_AT_25C = 10000.0f;
-constexpr float NTC_BETA = 3950.0f;
+// KY-028: VCC -- 10k NTC (B=3950) -- AO -- fixed resistor -- GND, powered from 3.3V.
+// AO rises as temperature rises. KY028_FIXED_OHMS was calibrated from one reading
+// (AO ~630 mV at ~22 C); tweak it if the temperature is consistently off.
+// The DO comparator pin is not used.
+constexpr float KY028_VCC_MV = 3300.0f;
+constexpr float KY028_FIXED_OHMS = 2700.0f;
+constexpr float KY028_NTC_OHMS_25C = 10000.0f;
+constexpr float KY028_NTC_BETA = 3950.0f;
 
 struct Packet {
   uint32_t id;
@@ -34,6 +40,7 @@ struct Packet {
 
 portMUX_TYPE tach_lock = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t pulse_count = 0;
+volatile uint32_t last_pulse_us = 0;
 QueueHandle_t send_results = nullptr;
 bool radio_ready = false;
 bool send_pending = false;
@@ -46,8 +53,15 @@ unsigned long last_sample = 0;
 int duty_cycle = PWM_MAX / 2;
 
 void IRAM_ATTR countPulse(){
+  if(digitalRead(TACH_PIN)){
+    return;  // spike already gone: PWM noise, not a real tach pulse
+  }
+  const uint32_t now = micros();
   portENTER_CRITICAL_ISR(&tach_lock);
-  ++pulse_count;
+  if(now - last_pulse_us >= TACH_MIN_PULSE_US){
+    last_pulse_us = now;
+    ++pulse_count;
+  }
   portEXIT_CRITICAL_ISR(&tach_lock);
 }
 
@@ -73,33 +87,45 @@ float readVibration(){
     return NAN;
   }
 
-  Wire.beginTransmission(mpu_address);
-  Wire.write(0x3b);
-  if(Wire.endTransmission(false) != 0 || Wire.requestFrom(mpu_address, 6) != 6){
-    mpu_address = 0;
-    return NAN;
+  // Vibration = standard deviation of |acceleration| over a burst of samples.
+  // This removes gravity and the sensor's static offset.
+  float sum = 0.0f;
+  float sum_squared = 0.0f;
+  for(int sample = 0; sample < VIBRATION_SAMPLES; ++sample){
+    Wire.beginTransmission(mpu_address);
+    Wire.write(0x3b);
+    if(Wire.endTransmission(false) != 0 || Wire.requestFrom(mpu_address, 6) != 6){
+      mpu_address = 0;
+      return NAN;
+    }
+    float magnitude_squared = 0.0f;
+    for(int axis = 0; axis < 3; ++axis){
+      const uint16_t high = Wire.read();
+      const uint16_t low = Wire.read();
+      const float acceleration = static_cast<int16_t>((high << 8) | low) / 16384.0f;
+      magnitude_squared += acceleration * acceleration;
+    }
+    const float magnitude = sqrtf(magnitude_squared);
+    sum += magnitude;
+    sum_squared += magnitude * magnitude;
+    delayMicroseconds(1000);
   }
-  float magnitude_squared = 0.0f;
-  for(int axis = 0; axis < 3; ++axis){
-    const uint16_t high = Wire.read();
-    const uint16_t low = Wire.read();
-    const float acceleration = static_cast<int16_t>((high << 8) | low) / 16384.0f;
-    magnitude_squared += acceleration * acceleration;
-  }
-  return fabsf(sqrtf(magnitude_squared) - 1.0f);
+  const float mean = sum / VIBRATION_SAMPLES;
+  return sqrtf(fmaxf(sum_squared / VIBRATION_SAMPLES - mean * mean, 0.0f));
 }
 
 float readTemperature(){
-  unsigned millivolts = 0;
+  float millivolts = 0.0f;
   for(int i = 0; i < 8; ++i){
     millivolts += analogReadMilliVolts(TEMP_AO);
   }
-  const float voltage = millivolts / 8.0f;
-  if(voltage < 20.0f || voltage > 3050.0f){
-    return NAN;
+  millivolts /= 8.0f;
+  if(millivolts < 20.0f || millivolts > 3050.0f){
+    return NAN;  // AO near a rail: sensor unplugged or shorted
   }
-  const float resistance = DIVIDER_OHMS * voltage / (SUPPLY_MV - voltage);
-  return 1.0f / (1.0f / 298.15f + logf(resistance / NTC_OHMS_AT_25C) / NTC_BETA) - 273.15f;
+  const float ntc_ohms = KY028_FIXED_OHMS * (KY028_VCC_MV - millivolts) / millivolts;
+  const float kelvin = 1.0f / (1.0f / 298.15f + logf(ntc_ohms / KY028_NTC_OHMS_25C) / KY028_NTC_BETA);
+  return kelvin - 273.15f;
 }
 
 void onSend(const esp_now_send_info_t *, esp_now_send_status_t status){
@@ -187,8 +213,8 @@ void loop(){
   const Packet reading{NODE_ID, readTemperature(), readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
     duty_cycle * 100 / PWM_MAX};
-  Serial0.printf("Temp %.2f C | Vibration %.3f g | RPM %.0f | Duty %ld%%\n",
-    reading.temperature, reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle));
+  Serial0.printf("Temp %.2f C (AO %u mV) | Vibration %.3f g | RPM %.0f | Duty %ld%%\n",
+    reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle));
   if(radio_ready && !send_pending){
     send_pending = esp_now_send(GATEWAY_MAC,
       reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == ESP_OK;
