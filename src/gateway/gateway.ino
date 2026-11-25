@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <DHT.h>
 #include <ArduinoJson.h>
 #include <esp_now.h>
 #include <HTTPClient.h>
@@ -12,6 +13,8 @@
 #include "secrets.h"
 #include "root_ca.h"
 
+#define DHTPIN 4
+#define DHTTYPE DHT11
 #define P_HIGH 3
 #define P_MEDIUM 2
 #define P_LOW 1
@@ -21,10 +24,12 @@ uint8_t SENSOR_MAC[][6] = {
 };
 
 constexpr uint32_t CLUSTER_ID = 1;
-constexpr bool MOCK = true;
+constexpr bool MOCK = false;
 constexpr uint32_t NODE_TIMEOUT_MS = 60000;
 constexpr uint32_t UPLOAD_INTERVAL_MS = 5000;
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
+
+DHT dht(DHTPIN, DHTTYPE);
 
 QueueHandle_t readings = nullptr, uploads = nullptr;
 uint32_t last_seen[SENSOR_COUNT] = {0};
@@ -51,13 +56,13 @@ typedef struct{
 telemetry latest = {};
 
 float read_humidity(){
-  // plz implement
-  return NAN;
+  float humidity = dht.readHumidity();
+  return humidity;
 }
 
 float read_roomtemp(){
-  // plz implement
-  return NAN;
+  float temperature = dht.readTemperature();
+  return temperature;
 }
 
 float read_voltage(){
@@ -203,6 +208,7 @@ void sensor_receive(void *param){
 void setup(){
   Serial.begin(115200);
   Serial.printf("setup started!!\n");
+  dht.begin();
   latest.cluster_id = CLUSTER_ID;
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
