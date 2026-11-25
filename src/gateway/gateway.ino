@@ -32,8 +32,6 @@ constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
 DHT dht(DHTPIN, DHTTYPE);
 
 QueueHandle_t readings = nullptr, uploads = nullptr;
-uint32_t last_seen[SENSOR_COUNT] = {0};
-bool alive[SENSOR_COUNT] = {0};
 
 typedef struct{
   uint32_t id;
@@ -47,6 +45,8 @@ typedef struct{
   uint32_t cluster_id;
   uint32_t node_count;
   packet readings[SENSOR_COUNT];
+  uint32_t last_seen[SENSOR_COUNT];
+  bool alive[SENSOR_COUNT];
   struct timeval received_at;
   float humidity;
   float room_temperature;
@@ -71,19 +71,13 @@ float read_voltage(){
 }
 
 void package(telemetry &pkg, const packet &incoming){
-  for(uint32_t i=0;i<pkg.node_count;i++){
-    if(pkg.readings[i].id == incoming.id){
-      pkg.readings[i] = incoming;
-      last_seen[i] = millis();
-      alive[i] = true;
-      return;
-    }
+  if(incoming.id == 0 || incoming.id > pkg.node_count){
+    return;
   }
-  if(pkg.node_count < SENSOR_COUNT){
-    last_seen[pkg.node_count] = millis();
-    alive[pkg.node_count] = true;
-    pkg.readings[pkg.node_count++] = incoming;
-  }
+  const size_t index = incoming.id - 1;
+  pkg.readings[index] = incoming;
+  pkg.last_seen[index] = millis();
+  pkg.alive[index] = true;
 }
 
 void receive(const esp_now_recv_info_t *info, const uint8_t *data, int len){
@@ -112,11 +106,10 @@ void cloud_send(void *param){
   telemetry pkg = {};
   char timestamp[28];
   const TickType_t interval = pdMS_TO_TICKS(UPLOAD_INTERVAL_MS);
+  TickType_t last_wake = xTaskGetTickCount();
   for(;;){
-    xQueueReceive(uploads,&pkg,interval);
-    if(!pkg.node_count){
-      continue;
-    }
+    while(xQueueReceive(uploads, &pkg, 0) == pdTRUE){}
+    vTaskDelayUntil(&last_wake, interval);
     if(!make_timestamp(pkg.received_at, timestamp, sizeof(timestamp))){
       Serial.printf("Reading skipped: NTP clock not synchronized\n");
       continue;
@@ -131,7 +124,7 @@ void cloud_send(void *param){
     JsonArray array = doc["readings"].to<JsonArray>();
     for(uint32_t i=0;i<pkg.node_count;i++){
       JsonObject item = array.add<JsonObject>();
-      bool node_alive = alive[i] && (uint32_t)(millis() - last_seen[i]) < NODE_TIMEOUT_MS;
+      bool node_alive = pkg.alive[i] && (uint32_t)(millis() - pkg.last_seen[i]) < NODE_TIMEOUT_MS;
       item["id"] = pkg.readings[i].id;
       item["alive"] = node_alive;
       item["temperature"] = node_alive ? pkg.readings[i].temperature : NAN;
@@ -157,9 +150,11 @@ void cloud_send(void *param){
     http.setTimeout(3000);
     http.addHeader("Content-Type", "application/json");
     http.addHeader("Authorization", String("Bearer ") + GATEWAY_TOKEN);
+    Serial.printf("Attempting upload at %lu ms\n", millis());
     int status = http.POST(json);
     http.end();
     Serial.printf("Upload status: %d\n", status);
+    Serial.printf("Payload: %s\n",json.c_str());
   }
 }
 
@@ -186,16 +181,13 @@ void sensor_receive(void *param){
         updated = true;
       }
     }
-    else if(xQueueReceive(readings, &incoming, portMAX_DELAY) == pdTRUE){
-      package(latest, incoming);
-      updated = true;
-      while(xQueueReceive(readings, &incoming, 0) == pdTRUE){
+    else {
+      if(xQueueReceive(readings, &incoming, pdMS_TO_TICKS(UPLOAD_INTERVAL_MS)) == pdTRUE){
         package(latest, incoming);
+        while(xQueueReceive(readings, &incoming, 0) == pdTRUE){
+          package(latest, incoming);
+        }
       }
-    }
-    if(!updated){
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
     }
     latest.humidity = read_humidity();
     latest.room_temperature = read_roomtemp();
@@ -210,6 +202,10 @@ void setup(){
   Serial.printf("setup started!!\n");
   dht.begin();
   latest.cluster_id = CLUSTER_ID;
+  latest.node_count = SENSOR_COUNT;
+  for(uint32_t i=0;i<latest.node_count;i++){
+    latest.readings[i].id = i + 1;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
