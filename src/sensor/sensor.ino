@@ -13,11 +13,10 @@ const uint8_t GATEWAY_MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xBC, 0x50};
 constexpr int MPU_SCL = 17;
 constexpr int MPU_SDA = 18;
 constexpr int TEMP_AO = 4;
-constexpr int PWM_PIN = 41;
-constexpr int TACH_PIN = 40;
+constexpr int PWM_PIN = 40;   // fan CONT
+constexpr int TACH_PIN = 41;  // fan SIG
 constexpr int PWM_MAX = 255;
-constexpr float TACH_PULSES_PER_REV = 2.0f;   // standard PC/server fan tach
-constexpr uint32_t TACH_MIN_PULSE_US = 1000;   // ignore PWM noise edges (<1 ms apart)
+constexpr float TACH_PULSES_PER_REV = 4.0f;  // per fan datasheet
 constexpr int VIBRATION_SAMPLES = 50;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
 
@@ -40,7 +39,6 @@ struct Packet {
 
 portMUX_TYPE tach_lock = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t pulse_count = 0;
-volatile uint32_t last_pulse_us = 0;
 QueueHandle_t send_results = nullptr;
 bool radio_ready = false;
 bool send_pending = false;
@@ -53,15 +51,8 @@ unsigned long last_sample = 0;
 int duty_cycle = PWM_MAX / 2;
 
 void IRAM_ATTR countPulse(){
-  if(digitalRead(TACH_PIN)){
-    return;  // spike already gone: PWM noise, not a real tach pulse
-  }
-  const uint32_t now = micros();
   portENTER_CRITICAL_ISR(&tach_lock);
-  if(now - last_pulse_us >= TACH_MIN_PULSE_US){
-    last_pulse_us = now;
-    ++pulse_count;
-  }
+  ++pulse_count;
   portEXIT_CRITICAL_ISR(&tach_lock);
 }
 
