@@ -252,6 +252,7 @@ void loop(){
   pulse_count = 0;
   portEXIT_CRITICAL(&tach_lock);
 
+  const int32_t measured_duty_pct = duty_cycle * 100 / PWM_MAX;
   const float temperature = readTemperature();
   // No gateway command path exists yet, so the PID also drives the fan while online.
   // When gateway commands are added, apply them here while gateway_online and
@@ -260,7 +261,7 @@ void loop(){
 
   const Packet reading{NODE_ID, temperature, readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
-    duty_cycle * 100 / PWM_MAX};
+    measured_duty_pct};
 // Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
   Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
     reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle),
