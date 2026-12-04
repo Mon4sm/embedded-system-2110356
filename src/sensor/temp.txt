@@ -1,5 +1,0 @@
-46 SDA
-9 SCL
-ALER 6
-
-
