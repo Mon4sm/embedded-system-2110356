@@ -19,6 +19,16 @@ constexpr int PWM_MAX = 255;
 constexpr float TACH_PULSES_PER_REV = 4.0f;  // per fan datasheet
 constexpr int VIBRATION_SAMPLES = 50;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
+constexpr unsigned long GATEWAY_TIMEOUT_MS = 5000;  // no ESP-NOW ack for this long = offline
+
+// Local PI controller (fallback while the gateway is unreachable).
+// Error = temperature - setpoint, so a hotter component means a faster fan.
+constexpr float PID_SETPOINT_C = 40.0f;
+constexpr float PID_KP = 10.0f;      // % duty per degC (tune on the real heatsink)
+constexpr float PID_KI = 0.2f;       // % duty per degC per second (tune on the real heatsink)
+constexpr float PID_MIN_DUTY = 20.0f;  // %; the fan never fully stops under PID
+constexpr float PID_MAX_DUTY = 100.0f; // %
+constexpr float FAILSAFE_DUTY = 100.0f; // % when the temperature reading is invalid
 
 // KY-028: VCC -- fixed resistance -- AO -- 10k NTC (B=3950) -- GND, powered from 3.3V.
 // AO falls as temperature rises. KY028_FIXED_OHMS was calibrated from one point:
@@ -50,6 +60,46 @@ uint8_t first_channel = 1;
 uint8_t last_channel = 11;
 unsigned long last_sample = 0;
 int duty_cycle = PWM_MAX / 2;
+unsigned long last_ack = 0;  // millis() of the last successful send to the gateway
+bool gateway_online = false;
+bool pid_active = false;
+float pid_integral = 0.0f;  // % duty
+
+// One PI step. Returns the new duty in percent.
+float pidStep(float temperature, float dt_s){
+  if(isnan(temperature)){
+    return FAILSAFE_DUTY;
+  }
+  const float error = temperature - PID_SETPOINT_C;
+  const float proportional = PID_KP * error;
+  if(!pid_active){
+    // Bumpless start: continue from the duty the fan is already running at.
+    pid_active = true;
+    pid_integral = constrain(duty_cycle * 100.0f / PWM_MAX - proportional, 0.0f, PID_MAX_DUTY);
+  }
+  const float candidate = constrain(pid_integral + PID_KI * error * dt_s, 0.0f, PID_MAX_DUTY);
+  const float output = proportional + candidate;
+  // Anti-windup: only integrate when it does not push further into a saturated limit.
+  if(output > PID_MAX_DUTY){
+    if(error < 0.0f){
+      pid_integral = candidate;
+    }
+    return PID_MAX_DUTY;
+  }
+  if(output < PID_MIN_DUTY){
+    if(error > 0.0f){
+      pid_integral = candidate;
+    }
+    return PID_MIN_DUTY;
+  }
+  pid_integral = candidate;
+  return output;
+}
+
+void setDutyPercent(float percent){
+  duty_cycle = lroundf(constrain(percent, 0.0f, 100.0f) * PWM_MAX / 100.0f);
+  ledcWrite(PWM_PIN, duty_cycle);
+}
 
 void IRAM_ATTR countPulse(){
   portENTER_CRITICAL_ISR(&tach_lock);
@@ -136,7 +186,6 @@ void tryNextChannel(){
 
 void setup(){
   Serial.begin(115200);
-  Serial.setTimeout(50);
   i2c_ready = Wire.begin(MPU_SDA, MPU_SCL, 100000);
   analogSetPinAttenuation(TEMP_AO, ADC_11db);
   pinMode(TACH_PIN, INPUT_PULLUP);
@@ -172,22 +221,23 @@ void setup(){
 }
 
 void loop(){
-  if(Serial.available()){
-    String input = Serial.readStringUntil('\n');
-    input.trim();
-    if(input.length()){
-      const int percent = constrain(input.toInt(), 0, 100);
-      duty_cycle = map(percent, 0, 100, 0, PWM_MAX);
-      ledcWrite(PWM_PIN, duty_cycle);
-    }
-  }
-
   esp_now_send_status_t status;
   if(send_pending && xQueueReceive(send_results, &status, 0) == pdTRUE){
     send_pending = false;
-    if(status != ESP_NOW_SEND_SUCCESS){
+    if(status == ESP_NOW_SEND_SUCCESS){
+      last_ack = millis();
+      if(!gateway_online){
+        gateway_online = true;
+        Serial.println("Gateway reachable");
+      }
+    }
+    else{
       tryNextChannel();
     }
+  }
+  if(gateway_online && millis() - last_ack >= GATEWAY_TIMEOUT_MS){
+    gateway_online = false;
+    Serial.println("Gateway unreachable: local PID control");
   }
 
   const unsigned long now = millis();
@@ -202,11 +252,19 @@ void loop(){
   pulse_count = 0;
   portEXIT_CRITICAL(&tach_lock);
 
-  const Packet reading{NODE_ID, readTemperature(), readVibration(),
+  const float temperature = readTemperature();
+  // No gateway command path exists yet, so the PID also drives the fan while online.
+  // When gateway commands are added, apply them here while gateway_online and
+  // set pid_active = false so the PID restarts bumplessly on the next fallback.
+  setDutyPercent(pidStep(temperature, elapsed / 1000.0f));
+
+  const Packet reading{NODE_ID, temperature, readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
     duty_cycle * 100 / PWM_MAX};
-  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%%\n",
-    reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle));
+// Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
+  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
+    reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle),
+    gateway_online ? "online" : "offline");
   if(radio_ready && !send_pending){
     send_pending = esp_now_send(GATEWAY_MAC,
       reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == ESP_OK;
