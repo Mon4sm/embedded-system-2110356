@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <DHT.h>
+#include <Wire.h>
 #include <ArduinoJson.h>
 #include <esp_now.h>
 #include <HTTPClient.h>
@@ -15,6 +16,9 @@
 
 #define DHTPIN 4
 #define DHTTYPE DHT11
+#define INA226_SDA 46
+#define INA226_SCL 9
+#define INA226_ALERT 6
 #define P_HIGH 3
 #define P_MEDIUM 2
 #define P_LOW 1
@@ -65,9 +69,29 @@ float read_roomtemp(){
   return temperature;
 }
 
+constexpr uint8_t INA226_ADDR = 0x40;      // A0 = A1 = GND
+constexpr uint8_t INA226_REG_BUS_V = 0x02; // bus voltage register
+constexpr float INA226_BUS_LSB_V = 1.25e-3f;
+
+bool ina226_read_reg(uint8_t reg, uint16_t &value){
+  Wire.beginTransmission(INA226_ADDR);
+  Wire.write(reg);
+  if(Wire.endTransmission(false) != 0){
+    return false;
+  }
+  if(Wire.requestFrom(INA226_ADDR, (uint8_t)2) != 2){
+    return false;
+  }
+  value = ((uint16_t)Wire.read() << 8) | Wire.read();
+  return true;
+}
+
 float read_voltage(){
-  // plz implement
-  return NAN;
+  uint16_t raw = 0;
+  if(!ina226_read_reg(INA226_REG_BUS_V, raw)){
+    return NAN;
+  }
+  return (raw & 0x7FFF) * INA226_BUS_LSB_V;
 }
 
 void package(telemetry &pkg, const packet &incoming){
@@ -201,6 +225,7 @@ void setup(){
   Serial.begin(115200);
   Serial.printf("setup started!!\n");
   dht.begin();
+  Wire.begin(INA226_SDA, INA226_SCL, 100000);
   latest.cluster_id = CLUSTER_ID;
   latest.node_count = SENSOR_COUNT;
   for(uint32_t i=0;i<latest.node_count;i++){

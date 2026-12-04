@@ -20,19 +20,20 @@ constexpr float TACH_PULSES_PER_REV = 4.0f;  // per fan datasheet
 constexpr int VIBRATION_SAMPLES = 50;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
 
-// KY-028: VCC -- 10k NTC (B=3950) -- AO -- fixed resistor -- GND, powered from 3.3V.
-// AO rises as temperature rises. KY028_FIXED_OHMS was calibrated from one reading
-// (AO ~630 mV at ~22 C); tweak it if the temperature is consistently off.
+// KY-028: VCC -- fixed resistance -- AO -- 10k NTC (B=3950) -- GND, powered from 3.3V.
+// AO falls as temperature rises. KY028_FIXED_OHMS was calibrated from one point:
+// AO ~540 mV at 21.7 C (gateway DHT11 reference, +/-2 C).
+// Re-calibrate if the module's trim pot is turned.
 // The DO comparator pin is not used.
 constexpr float KY028_VCC_MV = 3300.0f;
-constexpr float KY028_FIXED_OHMS = 2700.0f;
+constexpr float KY028_FIXED_OHMS = 59280.0f;
 constexpr float KY028_NTC_OHMS_25C = 10000.0f;
 constexpr float KY028_NTC_BETA = 3950.0f;
 
 struct Packet {
   uint32_t id;
   float temperature;
-  float vibration;
+  float vibration;  // mg
   float rpm;
   int32_t duty_cycle;
 };
@@ -78,7 +79,7 @@ float readVibration(){
     return NAN;
   }
 
-  // Vibration = standard deviation of |acceleration| over a burst of samples.
+  // Vibration = standard deviation of |acceleration| over a burst of samples, in mg.
   // This removes gravity and the sensor's static offset.
   float sum = 0.0f;
   float sum_squared = 0.0f;
@@ -102,7 +103,7 @@ float readVibration(){
     delayMicroseconds(1000);
   }
   const float mean = sum / VIBRATION_SAMPLES;
-  return sqrtf(fmaxf(sum_squared / VIBRATION_SAMPLES - mean * mean, 0.0f));
+  return 1000.0f * sqrtf(fmaxf(sum_squared / VIBRATION_SAMPLES - mean * mean, 0.0f));
 }
 
 float readTemperature(){
@@ -114,7 +115,7 @@ float readTemperature(){
   if(millivolts < 20.0f || millivolts > 3050.0f){
     return NAN;  // AO near a rail: sensor unplugged or shorted
   }
-  const float ntc_ohms = KY028_FIXED_OHMS * (KY028_VCC_MV - millivolts) / millivolts;
+  const float ntc_ohms = KY028_FIXED_OHMS * millivolts / (KY028_VCC_MV - millivolts);
   const float kelvin = 1.0f / (1.0f / 298.15f + logf(ntc_ohms / KY028_NTC_OHMS_25C) / KY028_NTC_BETA);
   return kelvin - 273.15f;
 }
@@ -127,15 +128,15 @@ void tryNextChannel(){
   for(uint8_t attempt = first_channel; attempt <= last_channel; ++attempt){
     channel = channel >= last_channel ? first_channel : channel + 1;
     if(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK){
-      Serial0.printf("Trying gateway on channel %u\n", channel);
+      Serial.printf("Trying gateway on channel %u\n", channel);
       return;
     }
   }
 }
 
 void setup(){
-  Serial0.begin(115200);
-  Serial0.setTimeout(50);
+  Serial.begin(115200);
+  Serial.setTimeout(50);
   i2c_ready = Wire.begin(MPU_SDA, MPU_SCL, 100000);
   analogSetPinAttenuation(TEMP_AO, ADC_11db);
   pinMode(TACH_PIN, INPUT_PULLUP);
@@ -143,7 +144,7 @@ void setup(){
     ledcWrite(PWM_PIN, duty_cycle);
   }
   else{
-    Serial0.println("PWM initialization failed");
+    Serial.println("PWM initialization failed");
   }
   attachInterrupt(digitalPinToInterrupt(TACH_PIN), countPulse, FALLING);
   last_sample = millis();
@@ -157,7 +158,7 @@ void setup(){
   channel = first_channel;
   send_results = xQueueCreate(1, sizeof(esp_now_send_status_t));
   if(!send_results || esp_now_init() != ESP_OK || esp_now_register_send_cb(onSend) != ESP_OK){
-    Serial0.println("ESP-NOW initialization failed");
+    Serial.println("ESP-NOW initialization failed");
     return;
   }
 
@@ -165,14 +166,14 @@ void setup(){
   memcpy(peer.peer_addr, GATEWAY_MAC, sizeof(GATEWAY_MAC));
   peer.ifidx = WIFI_IF_STA;
   radio_ready = esp_now_add_peer(&peer) == ESP_OK;
-  Serial0.printf("Sensor MAC: %s | ESP-NOW ready: %s\n",
+  Serial.printf("Sensor MAC: %s | ESP-NOW ready: %s\n",
     WiFi.macAddress().c_str(), radio_ready ? "yes" : "no");
   esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
 void loop(){
-  if(Serial0.available()){
-    String input = Serial0.readStringUntil('\n');
+  if(Serial.available()){
+    String input = Serial.readStringUntil('\n');
     input.trim();
     if(input.length()){
       const int percent = constrain(input.toInt(), 0, 100);
@@ -204,7 +205,7 @@ void loop(){
   const Packet reading{NODE_ID, readTemperature(), readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
     duty_cycle * 100 / PWM_MAX};
-  Serial0.printf("Temp %.2f C (AO %u mV) | Vibration %.3f g | RPM %.0f | Duty %ld%%\n",
+  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%%\n",
     reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle));
   if(radio_ready && !send_pending){
     send_pending = esp_now_send(GATEWAY_MAC,
