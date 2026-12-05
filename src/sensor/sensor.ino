@@ -14,7 +14,7 @@ constexpr int MPU_SCL = 17;
 constexpr int MPU_SDA = 18;
 constexpr int TEMP_AO = 4;
 constexpr int PWM_PIN = 40;   // fan CONT
-constexpr int TACH_PIN = 41;  // fan SIG
+constexpr int TACH_PIN = 1;  // fan SIG
 constexpr int PWM_MAX = 255;
 constexpr float TACH_PULSES_PER_REV = 4.0f;  // per fan datasheet
 constexpr int VIBRATION_SAMPLES = 50;
@@ -48,7 +48,17 @@ struct Packet {
   int32_t duty_cycle;
 };
 
+// Gateway -> sensor command; must match gateway.ino.
+struct Command {
+  uint32_t id;
+  int32_t duty_pct;  // 0..100 = forced duty, -1 = local PID
+};
+
 portMUX_TYPE tach_lock = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE command_lock = portMUX_INITIALIZER_UNLOCKED;
+int32_t command_duty = -1;
+unsigned long command_at = 0;
+bool command_received = false;
 volatile uint32_t pulse_count = 0;
 QueueHandle_t send_results = nullptr;
 bool radio_ready = false;
@@ -174,6 +184,22 @@ void onSend(const esp_now_send_info_t *, esp_now_send_status_t status){
   xQueueOverwrite(send_results, &status);
 }
 
+void onReceive(const esp_now_recv_info_t *, const uint8_t *data, int len){
+  if(data == nullptr || len != sizeof(Command)){
+    return;
+  }
+  Command command;
+  memcpy(&command, data, sizeof(command));
+  if(command.id != NODE_ID){
+    return;
+  }
+  portENTER_CRITICAL(&command_lock);
+  command_duty = command.duty_pct;
+  command_at = millis();
+  command_received = true;
+  portEXIT_CRITICAL(&command_lock);
+}
+
 void tryNextChannel(){
   for(uint8_t attempt = first_channel; attempt <= last_channel; ++attempt){
     channel = channel >= last_channel ? first_channel : channel + 1;
@@ -199,6 +225,9 @@ void setup(){
   last_sample = millis();
 
   WiFi.mode(WIFI_STA);
+  // Keep the radio awake: the gateway's command arrives tens of ms after our packet,
+  // and with power save on the radio is asleep by then and the command is lost.
+  WiFi.setSleep(false);
   wifi_country_t country{};
   if(esp_wifi_get_country(&country) == ESP_OK && country.schan && country.nchan){
     first_channel = country.schan;
@@ -206,7 +235,8 @@ void setup(){
   }
   channel = first_channel;
   send_results = xQueueCreate(1, sizeof(esp_now_send_status_t));
-  if(!send_results || esp_now_init() != ESP_OK || esp_now_register_send_cb(onSend) != ESP_OK){
+  if(!send_results || esp_now_init() != ESP_OK || esp_now_register_send_cb(onSend) != ESP_OK ||
+     esp_now_register_recv_cb(onReceive) != ESP_OK){
     Serial.println("ESP-NOW initialization failed");
     return;
   }
@@ -254,18 +284,39 @@ void loop(){
 
   const int32_t measured_duty_pct = duty_cycle * 100 / PWM_MAX;
   const float temperature = readTemperature();
-  // No gateway command path exists yet, so the PID also drives the fan while online.
-  // When gateway commands are added, apply them here while gateway_online and
-  // set pid_active = false so the PID restarts bumplessly on the next fallback.
-  setDutyPercent(pidStep(temperature, elapsed / 1000.0f));
+  // A fresh gateway command (0..100 %) overrides the PID. A release (-1) or no command
+  // for GATEWAY_TIMEOUT_MS hands control back to the local PID.
+  portENTER_CRITICAL(&command_lock);
+  const int32_t commanded = command_duty;
+  const unsigned long command_age = millis() - command_at;  // fresh millis(): command_at may be newer than `now`
+  const bool command_fresh = command_received && command_age < GATEWAY_TIMEOUT_MS;
+  portEXIT_CRITICAL(&command_lock);
+  static int32_t logged_command = -2;
+  if(command_received && commanded != logged_command){
+    logged_command = commanded;
+    if(commanded >= 0){
+      Serial.printf("Gateway command: duty %ld%%\n", static_cast<long>(commanded));
+    }
+    else{
+      Serial.println("Gateway command: local PID");
+    }
+  }
+  const bool gateway_control = command_fresh && commanded >= 0;
+  if(gateway_control){
+    setDutyPercent(commanded);
+    pid_active = false;  // the PID restarts bumplessly on the next fallback
+  }
+  else{
+    setDutyPercent(pidStep(temperature, elapsed / 1000.0f));
+  }
 
   const Packet reading{NODE_ID, temperature, readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
     measured_duty_pct};
 // Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
-  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
+  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s | Mode %s\n",
     reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle),
-    gateway_online ? "online" : "offline");
+    gateway_online ? "online" : "offline", gateway_control ? "gateway" : "PID");
   if(radio_ready && !send_pending){
     send_pending = esp_now_send(GATEWAY_MAC,
       reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == ESP_OK;

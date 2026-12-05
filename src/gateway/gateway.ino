@@ -14,6 +14,11 @@
 #include <freertos/queue.h>
 #include "secrets.h"
 #include "root_ca.h"
+#include <Chirale_TensorFlowLite.h>
+#include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
+#include "tensorflow/lite/schema/schema_generated.h"
+#include "model.h"
 
 #define DHTPIN 4
 #define DHTTYPE DHT11
@@ -25,7 +30,8 @@
 #define P_LOW 1
 
 uint8_t SENSOR_MAC[][6] = {
-  {0x80, 0xB5, 0x4E, 0xC1, 0xAF, 0x90}
+  {0x80, 0xB5, 0x4E, 0xC3, 0x38, 0x8C},  // node 1 (index = NODE_ID - 1); from the sensor's "Sensor MAC:" boot line
+  {0x80, 0xB5, 0x4E, 0xC1, 0xAD, 0x04},
 };
 
 constexpr uint32_t CLUSTER_ID = 1;
@@ -34,6 +40,23 @@ constexpr bool MOCK = false;
 constexpr bool CSV_LOG = true;
 constexpr uint32_t CSV_HEADER_EVERY = 60;  // rows; the monitor usually attaches after boot
 constexpr uint32_t NODE_TIMEOUT_MS = 60000;
+
+// Fault classifier (model.h): 5 standardized features -> 5 class logits.
+constexpr int FEATURE_COUNT = 5;
+constexpr int CLASS_COUNT = 5;
+// Must match train.py: FEATURES = (Temperature, Vibration, Voltage, RPM, DutyCycle)
+//                      STATES   = (normal, imbalance, overload, fan_stall, closed)
+// StandardScaler from data/training_report.json (scaler_mean / scaler_scale), same order:
+//                                            temperature_c, vibration_mg, bus_voltage_v, rpm,           duty_pct
+constexpr float FEATURE_MEAN[FEATURE_COUNT] = {37.46476354f, 41.67296942f, 9.21466212f, 1550.77070588f, 55.89176471f};
+constexpr float FEATURE_STD[FEATURE_COUNT]  = { 6.56300481f, 82.78055260f, 4.61080944f, 1376.11944762f, 30.08014867f};
+const char *const CLASS_NAMES[CLASS_COUNT] = {"normal", "imbalance", "overload", "fan_stall", "closed"};
+// Fan control per predicted class (same order). PID = let the sensor run its local PID.
+constexpr int32_t PID = -1;
+constexpr int32_t CLASS_DUTY[CLASS_COUNT] = {PID /*normal*/, 0 /*imbalance*/, 100 /*overload*/, PID /*fan_stall*/, PID /*closed*/};
+constexpr bool CLASS_ALERT[CLASS_COUNT] = {false, false, false, true, true};
+constexpr int CONFIRM_COUNT = 3;  // identical predictions in a row before the command changes
+constexpr size_t TENSOR_ARENA_SIZE = 8 * 1024;
 constexpr uint32_t UPLOAD_INTERVAL_MS = 5000;
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
 
@@ -48,6 +71,12 @@ typedef struct{
   float rpm;
   int32_t duty_cycle;
 } packet;
+
+// Gateway -> sensor command; must match sensor.ino.
+typedef struct{
+  uint32_t id;
+  int32_t duty_pct;  // 0..100 = forced duty, -1 = local PID
+} command;
 
 typedef struct{
   uint32_t cluster_id;
@@ -158,10 +187,148 @@ bool make_timestamp(const struct timeval& received_at, char* timestamp, size_t s
   return length > 0 && length < static_cast<int>(size);
 }
 
-void print_csv_row(const packet &p, float ambient, float humidity, float voltage){
+alignas(16) uint8_t tensor_arena[TENSOR_ARENA_SIZE];
+tflite::MicroInterpreter *interpreter = nullptr;  // nullptr = classification disabled
+
+void model_setup(){
+  const tflite::Model *tfl_model = tflite::GetModel(model);
+  if(tfl_model->version() != TFLITE_SCHEMA_VERSION){
+    status("model error: schema %lu, expected %d\n", static_cast<unsigned long>(tfl_model->version()), TFLITE_SCHEMA_VERSION);
+    return;
+  }
+  static tflite::MicroMutableOpResolver<1> resolver;
+  resolver.AddFullyConnected();
+  static tflite::MicroInterpreter static_interpreter(tfl_model, resolver, tensor_arena, TENSOR_ARENA_SIZE);
+  if(static_interpreter.AllocateTensors() != kTfLiteOk){
+    status("model error: AllocateTensors failed\n");
+    return;
+  }
+  const TfLiteTensor *in = static_interpreter.input(0);
+  const TfLiteTensor *out = static_interpreter.output(0);
+  if(in->type != kTfLiteInt8 || out->type != kTfLiteInt8 ||
+     in->dims->size != 2 || in->dims->data[1] != FEATURE_COUNT ||
+     out->dims->size != 2 || out->dims->data[1] != CLASS_COUNT){
+    status("model error: expected int8 [1,%d] -> [1,%d]\n", FEATURE_COUNT, CLASS_COUNT);
+    return;
+  }
+  interpreter = &static_interpreter;
+  status("model ready: arena used=%u bytes\n", static_cast<unsigned>(interpreter->arena_used_bytes()));
+  bool placeholders = true;
+  for(int i = 0; i < FEATURE_COUNT; ++i){
+    placeholders = placeholders && FEATURE_MEAN[i] == 0.0f && FEATURE_STD[i] == 1.0f;
+  }
+  if(placeholders){
+    status("model: scaler placeholders, predictions are meaningless\n");
+  }
+}
+
+// Runs the classifier on one reading. Returns false (no prediction) if the model
+// is unavailable or any input is NaN.
+bool classify(const packet &p, float voltage, int &cls, float &confidence){
+  if(!interpreter){
+    return false;
+  }
+  const float features[FEATURE_COUNT] = {
+    p.temperature, p.vibration, voltage, p.rpm, static_cast<float>(p.duty_cycle)};
+  TfLiteTensor *in = interpreter->input(0);
+  const float in_scale = in->params.scale;
+  const int in_zero = in->params.zero_point;
+  for(int i = 0; i < FEATURE_COUNT; ++i){
+    if(isnan(features[i])){
+      return false;
+    }
+    const float z = (features[i] - FEATURE_MEAN[i]) / FEATURE_STD[i];
+    const long q = lrintf(z / in_scale) + in_zero;  // np.rint, as in train.py evaluate_int8
+    in->data.int8[i] = static_cast<int8_t>(q < -128 ? -128 : (q > 127 ? 127 : q));
+  }
+  if(interpreter->Invoke() != kTfLiteOk){
+    return false;
+  }
+  const TfLiteTensor *out = interpreter->output(0);
+  float logits[CLASS_COUNT];
+  cls = 0;
+  for(int i = 0; i < CLASS_COUNT; ++i){
+    logits[i] = (out->data.int8[i] - out->params.zero_point) * out->params.scale;
+    if(logits[i] > logits[cls]){
+      cls = i;
+    }
+  }
+  float sum = 0.0f;
+  for(int i = 0; i < CLASS_COUNT; ++i){
+    sum += expf(logits[i] - logits[cls]);
+  }
+  confidence = 1.0f / sum;  // softmax probability of the winning class
+  return true;
+}
+
+// cls < 0 = no prediction (prediction columns left empty).
+// Command counters, printed in the heartbeat (boot-time lines are lost before the monitor attaches).
+// acked/no_ack are MAC-level ACKs from the sensor radio, counted in the Wi-Fi task.
+volatile uint32_t cmd_queued = 0, cmd_send_err = 0, cmd_acked = 0, cmd_no_ack = 0;
+volatile esp_err_t cmd_last_err = ESP_OK;
+void command_sent(const esp_now_send_info_t *, esp_now_send_status_t result){
+  if(result == ESP_NOW_SEND_SUCCESS){
+    ++cmd_acked;
+  }
+  else{
+    ++cmd_no_ack;
+  }
+}
+
+struct control_state{
+  int candidate = -1;
+  int streak = 0;
+  int active = -1;
+  int32_t duty = PID;
+};
+
+// Debounce the prediction, update the node's command on a confirmed change, and send it.
+// Sent after every packet so the sensor's 5 s command timeout doesn't expire.
+void control(const packet &p, int cls){
+  static control_state state[SENSOR_COUNT];
+  if(p.id == 0 || p.id > SENSOR_COUNT){
+    return;
+  }
+  control_state &node = state[p.id - 1];
+  if(cls >= 0){
+    if(cls == node.candidate){
+      if(node.streak < CONFIRM_COUNT){
+        ++node.streak;
+      }
+    }
+    else{
+      node.candidate = cls;
+      node.streak = 1;
+    }
+    if(node.streak >= CONFIRM_COUNT && cls != node.active){
+      node.active = cls;
+      node.duty = CLASS_DUTY[cls];
+      if(node.duty == PID){
+        status("control node %u: %s -> duty PID\n", (unsigned)p.id, CLASS_NAMES[cls]);
+      }
+      else{
+        status("control node %u: %s -> duty %ld%%\n", (unsigned)p.id, CLASS_NAMES[cls], (long)node.duty);
+      }
+      if(CLASS_ALERT[cls]){
+        status("ALERT node %u: %s\n", (unsigned)p.id, CLASS_NAMES[cls]);
+      }
+    }
+  }
+  const command cmd{p.id, node.duty};
+  const esp_err_t err = esp_now_send(SENSOR_MAC[p.id - 1], reinterpret_cast<const uint8_t *>(&cmd), sizeof(cmd));
+  if(err == ESP_OK){
+    ++cmd_queued;
+  }
+  else{
+    ++cmd_send_err;
+    cmd_last_err = err;
+  }
+}
+
+void print_csv_row(const packet &p, float ambient, float humidity, float voltage, int cls, float confidence){
   static uint32_t rows = 0;
   if(rows++ % CSV_HEADER_EVERY == 0){
-    Serial.print("uptime_ms,utc,node_id,temperature_c,vibration_mg,rpm,duty_pct,ambient_c,humidity_pct,bus_voltage_v\n");
+    Serial.print("uptime_ms,utc,node_id,temperature_c,vibration_mg,rpm,duty_pct,ambient_c,humidity_pct,bus_voltage_v,predicted,confidence\n");
   }
   struct timeval now;
   gettimeofday(&now, nullptr);
@@ -169,11 +336,15 @@ void print_csv_row(const packet &p, float ambient, float humidity, float voltage
   if(!make_timestamp(now, utc, sizeof(utc))){
     utc[0] = '\0';  // NTP not synced yet
   }
+  char prediction[32] = ",";
+  if(cls >= 0){
+    snprintf(prediction, sizeof(prediction), "%s,%.2f", CLASS_NAMES[cls], confidence);
+  }
   // Stack buffer instead of Serial.printf, which mallocs for lines over 64 chars.
-  char row[160];
-  const int length = snprintf(row, sizeof(row), "%lu,%s,%lu,%.2f,%.1f,%.0f,%ld,%.1f,%.1f,%.3f\n",
+  char row[192];
+  const int length = snprintf(row, sizeof(row), "%lu,%s,%lu,%.2f,%.1f,%.0f,%ld,%.1f,%.1f,%.3f,%s\n",
     millis(), utc, static_cast<unsigned long>(p.id), p.temperature, p.vibration, p.rpm,
-    static_cast<long>(p.duty_cycle), ambient, humidity, voltage);
+    static_cast<long>(p.duty_cycle), ambient, humidity, voltage, prediction);
   if(length > 0 && length < static_cast<int>(sizeof(row))){
     Serial.write(reinterpret_cast<const uint8_t *>(row), length);
   }
@@ -260,8 +431,19 @@ void sensor_receive(void *param){
     latest.voltage = read_voltage();
     auto record = [](const packet &p){
       package(latest, p);
+      int cls = -1;
+      float confidence = 0.0f;
+      if(!classify(p, latest.voltage, cls, confidence)){
+        cls = -1;
+      }
+      if(!MOCK){
+        control(p, cls);
+      }
       if(CSV_LOG){
-        print_csv_row(p, latest.room_temperature, latest.humidity, latest.voltage);
+        print_csv_row(p, latest.room_temperature, latest.humidity, latest.voltage, cls, confidence);
+      }
+      else if(cls >= 0){
+        status("class: %s (%.2f)\n", CLASS_NAMES[cls], confidence);
       }
     };
     if(MOCK && have_packet){
@@ -296,6 +478,7 @@ void setup(){
   status("reset reason: %d\n", static_cast<int>(esp_reset_reason()));
   dht.begin();
   Wire.begin(INA226_SDA, INA226_SCL, 100000);
+  model_setup();
   latest.cluster_id = CLUSTER_ID;
   latest.node_count = SENSOR_COUNT;
   for(uint32_t i=0;i<latest.node_count;i++){
@@ -315,7 +498,8 @@ void setup(){
     return;
   }
   if(!MOCK){
-    if(esp_now_init() != ESP_OK || esp_now_register_recv_cb(receive) != ESP_OK){
+    if(esp_now_init() != ESP_OK || esp_now_register_recv_cb(receive) != ESP_OK ||
+       esp_now_register_send_cb(command_sent) != ESP_OK){
       status("ESP-NOW receiver initialization failed\n");
       return;
     }
@@ -333,7 +517,7 @@ void setup(){
   else{
     status("Mock mode: uploading dummy cluster readings\n");
   }
-  xTaskCreate(sensor_receive, "sensor_receive", 4096, nullptr, P_MEDIUM, &receive_task);
+  xTaskCreate(sensor_receive, "sensor_receive", 6144, nullptr, P_MEDIUM, &receive_task);
   xTaskCreate(cloud_send, "cloud_send", 8192, nullptr, P_LOW, &upload_task);
 }
 
@@ -344,6 +528,9 @@ void heartbeat(){
     return;
   }
   last = millis();
+  status("cmd: queued=%lu send_err=%lu (%s) acked=%lu no_ack=%lu\n",
+    (unsigned long)cmd_queued, (unsigned long)cmd_send_err, esp_err_to_name(cmd_last_err),
+    (unsigned long)cmd_acked, (unsigned long)cmd_no_ack);
   status("heap free=%u min=%u largest=%u | stack free: rx=%u up=%u | uptime=%lu\n",
     static_cast<unsigned>(ESP.getFreeHeap()),
     static_cast<unsigned>(ESP.getMinFreeHeap()),
