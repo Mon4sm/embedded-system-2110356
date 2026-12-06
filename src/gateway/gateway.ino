@@ -46,10 +46,11 @@ constexpr int FEATURE_COUNT = 5;
 constexpr int CLASS_COUNT = 5;
 // Must match train.py: FEATURES = (Temperature, Vibration, Voltage, RPM, DutyCycle)
 //                      STATES   = (normal, imbalance, overload, fan_stall, closed)
-// StandardScaler from data/training_report.json (scaler_mean / scaler_scale), same order:
-//                                            temperature_c, vibration_mg, bus_voltage_v, rpm,           duty_pct
-constexpr float FEATURE_MEAN[FEATURE_COUNT] = {37.46476354f, 41.67296942f, 9.21466212f, 1550.77070588f, 55.89176471f};
-constexpr float FEATURE_STD[FEATURE_COUNT]  = { 6.56300481f, 82.78055260f, 4.61080944f, 1376.11944762f, 30.08014867f};
+// StandardScaler (scaler_mean / scaler_scale) from the SAME training run as model.h
+// (currently src/training_report.json). Update both together on every retrain. Same order:
+//                                            temperature_c, vibration_mg,  bus_voltage_v, rpm,           duty_pct
+constexpr float FEATURE_MEAN[FEATURE_COUNT] = {36.88762256f, 146.21869123f, 9.58820696f, 1851.47254902f, 63.33294118f};
+constexpr float FEATURE_STD[FEATURE_COUNT]  = { 6.25074284f, 171.46759669f, 4.29313244f, 1425.04756970f, 31.93560821f};
 const char *const CLASS_NAMES[CLASS_COUNT] = {"normal", "imbalance", "overload", "fan_stall", "closed"};
 // Fan control per predicted class (same order). PID = let the sensor run its local PID.
 constexpr int32_t PID = -1;
