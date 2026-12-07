@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI-Based Cooling System Fault Detection</title>
+    <link rel="stylesheet" href="/static/monasm.css">
+    <link rel="stylesheet" href="/static/dashboard.css?v=monasm-5">
+    <script type="module" src="/static/dashboard.js?v=monasm-8"></script>
+</head>
+<body>
+    <div class="dashboard-shell">
+        <header class="masthead">
+            <div>
+                <h1 class="header1">AI-Based Cooling System Fault Detection</h1>
+                <p class="text-contrast">Fan cooling monitor</p>
+            </div>
+            <p id="connection" class="connection" role="status">Connecting…</p>
+        </header>
+        <hr class="top-line">
+
+        <main>
+            <div class="overview" aria-label="Fleet overview">
+                <article class="metric text-box"><span class="metric-label">Clusters</span><span class="header2 metric-value" id="cluster-total">—</span></article>
+                <article class="metric text-box"><span class="metric-label">Nodes</span><span class="header2 metric-value" id="node-total">—</span></article>
+                <article class="metric text-box"><span class="metric-label">Alive clusters</span><span class="header2 metric-value" id="active-total">—</span></article>
+                <article class="metric text-box"><span class="metric-label">Conditions to check</span><span class="header2 metric-value" id="alert-total">—</span></article>
+            </div>
+
+            <div class="workspace">
+                <aside class="panel text-box cluster-sidebar">
+                    <h2 class="header2">&gt; [Clusters]</h2>
+                    <nav id="clusters" aria-label="Clusters"></nav>
+                    <p id="cluster-empty">Waiting for gateway telemetry.</p>
+                </aside>
+
+                <div class="cluster-content">
+                    <section id="cluster-detail" hidden>
+                        <header class="cluster-heading">
+                            <div>
+                                <h2 class="header2" id="cluster-name"></h2>
+                                <p id="cluster-meta" class="muted"></p>
+                            </div>
+                            <button id="rename-cluster" type="button">Rename</button>
+                        </header>
+                        <div class="environment" aria-label="Cluster environment">
+                            <article class="metric text-box"><span class="metric-label">Room temperature</span><span class="header2 metric-value" id="room-temperature">—</span></article>
+                            <article class="metric text-box"><span class="metric-label">Humidity</span><span class="header2 metric-value" id="humidity">—</span></article>
+                            <article class="metric text-box"><span class="metric-label">Supply voltage</span><span class="header2 metric-value" id="voltage">—</span></article>
+                        </div>
+
+                        <section class="panel text-box temperature-panel" aria-labelledby="temperature-title">
+                            <header class="section-heading">
+                                <div>
+                                    <h3 class="header3" id="temperature-title">&gt; [Temperature history]</h3>
+                                    <p class="muted">Room and node temperatures in °C</p>
+                                </div>
+                                <label class="range-label">Range
+                                    <select id="history-range">
+                                        <option value="15">15 minutes</option>
+                                        <option value="60" selected>1 hour</option>
+                                        <option value="360">6 hours</option>
+                                        <option value="1440">24 hours</option>
+                                    </select>
+                                </label>
+                            </header>
+                            <div class="chart-wrap">
+                                <canvas id="temperature-chart" role="img" aria-label="Temperature history for the selected cluster"></canvas>
+                                <p id="history-status" class="chart-status" role="status">Loading temperatures…</p>
+                            </div>
+                            <ul id="chart-legend" class="legend" aria-label="Chart series"></ul>
+                        </section>
+
+                        <section class="panel text-box" aria-labelledby="nodes-title">
+                            <h3 class="header3" id="nodes-title">&gt; [Nodes]</h3>
+                            <p id="node-empty" class="muted">No nodes reported for this cluster.</p>
+                            <div id="node-table" class="table-wrap" hidden>
+                                <table>
+                                    <thead><tr>
+                                        <th scope="col">Node</th><th scope="col">Status</th><th scope="col">Temp. (°C)</th>
+                                        <th scope="col">Vibration (g)</th><th scope="col">Fan (RPM)</th>
+                                        <th scope="col">Duty (%)</th><th scope="col">Last sample</th><th scope="col">Name</th>
+                                        <th scope="col">Fan control</th>
+                                    </tr></thead>
+                                    <tbody id="nodes"></tbody>
+                                </table>
+                            </div>
+                        </section>
+
+                        <div class="operations">
+                            <section class="panel text-box" aria-labelledby="alerts-title">
+                                <h3 class="header3" id="alerts-title">&gt; [Conditions to check]</h3>
+                                <ul id="alerts" class="alerts"></ul>
+                                <p id="alerts-empty" class="muted">No conditions flagged for this cluster.</p>
+                            </section>
+                            <section class="panel text-box" aria-labelledby="control-title">
+                                <h3 class="header3" id="control-title">&gt; [Fan control]</h3>
+                                <p class="muted">Manual requests expire after five minutes. Check the reported duty above for the fan’s current setting.</p>
+                            </section>
+                        </div>
+                    </section>
+                    <section id="empty-detail" class="panel text-box empty-detail">
+                        <h2 class="header2">No clusters yet</h2>
+                        <p>Clusters and nodes appear after their first telemetry upload.</p>
+                    </section>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <dialog id="rename-dialog" aria-labelledby="rename-title">
+        <form id="rename-form">
+            <h2 class="header2" id="rename-title">Rename</h2>
+            <label for="device-name">Display name</label>
+            <input id="device-name" name="name" maxlength="80" required>
+            <p id="rename-error" role="alert" hidden></p>
+            <div class="dialog-actions">
+                <button id="rename-cancel" type="button">Cancel</button>
+                <button id="rename-save" class="primary" type="submit">Save name</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="override-dialog" aria-labelledby="override-title">
+        <form id="override-form">
+            <h2 class="header2" id="override-title">Manual fan override</h2>
+            <p id="override-node"></p>
+            <label for="override-duty">Requested duty cycle (%)</label>
+            <input id="override-duty" type="number" min="0" max="100" step="1" required>
+            <p id="override-error" role="alert" hidden></p>
+            <div class="dialog-actions">
+                <button id="override-close" type="button">Close</button>
+                <button id="override-cancel" type="button">Cancel request</button>
+                <button id="override-save" class="primary" type="submit">Request override</button>
+            </div>
+        </form>
+    </dialog>
+    <noscript>Enable JavaScript to load telemetry.</noscript>
+</body>
+</html>

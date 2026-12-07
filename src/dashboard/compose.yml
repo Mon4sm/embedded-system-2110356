@@ -1,0 +1,51 @@
+name: embedded-dashboard
+services:
+  embedded-app:
+    image: embedded-dashboard:local
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      PGHOST: embedded-postgres
+      PGUSER: embedded
+      PGDATABASE: embedded
+      PGPASSWORD: ${EMBEDDED_DB_PASSWORD:?set EMBEDDED_DB_PASSWORD}
+      PGCONNECT_TIMEOUT: "3"
+      PGOPTIONS: "-c statement_timeout=3000"
+      EMBEDDED_GATEWAY_TOKEN: ${EMBEDDED_GATEWAY_TOKEN:?set EMBEDDED_GATEWAY_TOKEN}
+    depends_on:
+      embedded-postgres:
+        condition: service_healthy
+    ports:
+      - "${EMBEDDED_BIND:-127.0.0.1}:${EMBEDDED_PORT:-2168}:8080"
+    networks: [embedded-web, embedded-database]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=4).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  embedded-postgres:
+    image: postgres:16.9-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: embedded
+      POSTGRES_DB: embedded
+      POSTGRES_PASSWORD: ${EMBEDDED_DB_PASSWORD:?set EMBEDDED_DB_PASSWORD}
+    volumes:
+      - embedded-data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    networks: [embedded-database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "embedded", "-d", "embedded"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  embedded-web:
+  embedded-database:
+    internal: true
+
+volumes:
+  embedded-data:

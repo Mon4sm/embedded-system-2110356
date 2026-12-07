@@ -1,0 +1,8 @@
+**
+!requirements.txt
+!database/cluster_telemetry.sql
+!main.py
+!passwords.py
+!index.html
+!static/
+!static/**
