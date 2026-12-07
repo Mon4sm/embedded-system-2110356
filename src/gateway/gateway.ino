@@ -12,6 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
+#include <freertos/event_groups.h>
 #include "secrets.h"
 #include "root_ca.h"
 #include <Chirale_TensorFlowLite.h>
@@ -32,6 +33,8 @@
 uint8_t SENSOR_MAC[][6] = {
   {0x80, 0xB5, 0x4E, 0xC3, 0x38, 0x8C},  // node 1 (index = NODE_ID - 1); from the sensor's "Sensor MAC:" boot line
   {0x80, 0xB5, 0x4E, 0xC1, 0xAD, 0x04},
+// d4:05:92:e6:bb:ac
+  {0xD4, 0x05, 0x92, 0xE6, 0xBB, 0xAC},
 };
 
 constexpr uint32_t CLUSTER_ID = 1;
@@ -59,14 +62,27 @@ constexpr bool CLASS_ALERT[CLASS_COUNT] = {false, false, false, true, true};
 constexpr int CONFIRM_COUNT = 3;  // identical predictions in a row before the command changes
 constexpr size_t TENSOR_ARENA_SIZE = 8 * 1024;
 constexpr uint32_t UPLOAD_INTERVAL_MS = 5000;
+constexpr uint32_t ENV_INTERVAL_MS = 2000;   // DHT11 cannot be read faster than every 2 s
+constexpr size_t BACKLOG_SIZE = 360;         // store-and-forward: 30 min of snapshots at 5 s
+constexpr int MAX_UPLOADS_PER_CYCLE = 12;    // drain a backlog without starving new snapshots
 constexpr size_t SENSOR_COUNT = sizeof(SENSOR_MAC) / sizeof(SENSOR_MAC[0]);
 
 DHT dht(DHTPIN, DHTTYPE);
 
-QueueHandle_t readings = nullptr, uploads = nullptr;
+// RTOS objects:
+//   readings : ESP-NOW callback -> control_task      (queue, 16 packets)
+//   env      : env_task -> control_task              (1-slot mailbox, latest gateway sensors)
+//   uploads  : control_task -> cloud_task            (1-slot mailbox, latest snapshot)
+//   net_events: loop() supervisor -> cloud_task      (event group: Wi-Fi up, clock synced)
+QueueHandle_t readings = nullptr, uploads = nullptr, env = nullptr;
+EventGroupHandle_t net_events = nullptr;
+constexpr EventBits_t NET_UP = BIT0;
+constexpr EventBits_t TIME_SYNCED = BIT1;
 
+// Sensor -> gateway packet; must match sensor.ino.
 typedef struct{
   uint32_t id;
+  uint32_t seq;  // +1 per new reading; a retransmission repeats it
   float temperature;
   float vibration;
   float rpm;
@@ -85,15 +101,22 @@ typedef struct{
   packet readings[SENSOR_COUNT];
   uint32_t last_seen[SENSOR_COUNT];
   bool alive[SENSOR_COUNT];
+  int8_t cls[SENSOR_COUNT];  // confirmed (debounced) class index, -1 = none yet; uploaded as "cls"
   struct timeval received_at;
   float humidity;
   float room_temperature;
   float voltage;
 } telemetry;
 
+typedef struct{
+  float humidity;
+  float room_temperature;
+  float voltage;
+} env_reading;
+
 telemetry latest = {};
 
-TaskHandle_t receive_task = nullptr, upload_task = nullptr;
+TaskHandle_t control_handle = nullptr, env_handle = nullptr, cloud_handle = nullptr;
 
 // Status/debug line. In CSV mode it is prefixed with "# " so CSV readers skip it.
 // Formatted on the stack (no malloc, so it still prints when the heap is exhausted)
@@ -276,6 +299,72 @@ void command_sent(const esp_now_send_info_t *, esp_now_send_status_t result){
   }
 }
 
+// Manual overrides from the dashboard: every POST /data response lists the active ones
+// (dashboard/main.py active_overrides). A node missing from the list has no override.
+// Written by cloud_task, read by control() in control_task.
+constexpr uint32_t OVERRIDE_CONTACT_TIMEOUT_MS = 3 * UPLOAD_INTERVAL_MS;  // no dashboard reply this long -> drop overrides
+struct manual_override{
+  bool active;
+  int32_t duty;       // 0..100 %
+  uint32_t until_ms;  // millis() when the dashboard's 5-minute request expires
+};
+manual_override overrides[SENSOR_COUNT] = {};
+uint32_t last_dashboard_contact = 0;
+portMUX_TYPE override_lock = portMUX_INITIALIZER_UNLOCKED;
+
+// True (and sets duty) while node `id` has a live dashboard override.
+bool manual_duty(uint32_t id, int32_t &duty){
+  if(id == 0 || id > SENSOR_COUNT){
+    return false;
+  }
+  const uint32_t now = millis();
+  bool active = false;
+  portENTER_CRITICAL(&override_lock);
+  const manual_override &o = overrides[id - 1];
+  if(o.active && (int32_t)(o.until_ms - now) > 0 &&
+     now - last_dashboard_contact < OVERRIDE_CONTACT_TIMEOUT_MS){
+    duty = o.duty;
+    active = true;
+  }
+  portEXIT_CRITICAL(&override_lock);
+  return active;
+}
+
+// Replace the override table with the one in a POST /data response body.
+void apply_overrides(const String &body){
+  JsonDocument doc;
+  if(deserializeJson(doc, body)){
+    status("override: unreadable dashboard response\n");
+    return;
+  }
+  const uint32_t now = millis();
+  manual_override fresh[SENSOR_COUNT] = {};
+  for(JsonObject item : doc["overrides"].as<JsonArray>()){
+    const uint32_t id = item["node_id"] | 0u;
+    const int32_t duty = item["duty_cycle"] | -1;
+    const int32_t remaining = item["remaining_ms"] | 0;
+    if(id == 0 || id > SENSOR_COUNT || duty < 0 || duty > 100 || remaining <= 0){
+      continue;
+    }
+    fresh[id - 1] = {true, duty, now + (uint32_t)remaining};
+  }
+  manual_override old[SENSOR_COUNT];
+  portENTER_CRITICAL(&override_lock);
+  memcpy(old, overrides, sizeof(old));
+  memcpy(overrides, fresh, sizeof(fresh));
+  last_dashboard_contact = now;
+  portEXIT_CRITICAL(&override_lock);
+  for(size_t i=0;i<SENSOR_COUNT;i++){
+    if(fresh[i].active && (!old[i].active || old[i].duty != fresh[i].duty)){
+      status("override node %u: %ld%% (%lu s left)\n", (unsigned)(i + 1), (long)fresh[i].duty,
+        (unsigned long)((fresh[i].until_ms - now) / 1000));
+    }
+    else if(!fresh[i].active && old[i].active){
+      status("override node %u: cleared, back to auto\n", (unsigned)(i + 1));
+    }
+  }
+}
+
 struct control_state{
   int candidate = -1;
   int streak = 0;
@@ -285,10 +374,11 @@ struct control_state{
 
 // Debounce the prediction, update the node's command on a confirmed change, and send it.
 // Sent after every packet so the sensor's 5 s command timeout doesn't expire.
-void control(const packet &p, int cls){
+// Returns the node's confirmed class (-1 = none yet), which is what gets uploaded as "cls".
+int control(const packet &p, int cls){
   static control_state state[SENSOR_COUNT];
   if(p.id == 0 || p.id > SENSOR_COUNT){
-    return;
+    return -1;
   }
   control_state &node = state[p.id - 1];
   if(cls >= 0){
@@ -315,7 +405,9 @@ void control(const packet &p, int cls){
       }
     }
   }
-  const command cmd{p.id, node.duty};
+  int32_t duty = node.duty;
+  manual_duty(p.id, duty);  // a dashboard override beats the model
+  const command cmd{p.id, duty};
   const esp_err_t err = esp_now_send(SENSOR_MAC[p.id - 1], reinterpret_cast<const uint8_t *>(&cmd), sizeof(cmd));
   if(err == ESP_OK){
     ++cmd_queued;
@@ -323,6 +415,53 @@ void control(const packet &p, int cls){
   else{
     ++cmd_send_err;
     cmd_last_err = err;
+  }
+  return node.active;
+}
+
+// Per-node sequence statistics (control_task only): delivery rate = unique / sensor attempts.
+struct seq_stats{
+  bool seen;
+  uint32_t last;
+  uint32_t unique;
+  uint32_t duplicates;
+  uint32_t missed;
+};
+seq_stats rx_stats[SENSOR_COUNT] = {};
+
+// False for a retransmission of a packet we already have (its ACK was lost).
+bool accept_seq(const packet &p){
+  if(p.id == 0 || p.id > SENSOR_COUNT){
+    return false;
+  }
+  seq_stats &st = rx_stats[p.id - 1];
+  if(st.seen && p.seq == st.last){
+    ++st.duplicates;
+    return false;
+  }
+  if(st.seen && p.seq > st.last){
+    st.missed += p.seq - st.last - 1;
+  }
+  else if(st.seen && p.seq < st.last){
+    status("node %u restarted (seq %lu -> %lu); counters reset\n", (unsigned)p.id,
+      (unsigned long)st.last, (unsigned long)p.seq);
+    st = {};
+  }
+  st.seen = true;
+  st.last = p.seq;
+  ++st.unique;
+  return true;
+}
+
+// Medium priority: slow gateway sensors (DHT11 blocks ~20 ms with interrupts off),
+// kept out of the control path and published as the latest value.
+void env_task(void *param){
+  const TickType_t interval = pdMS_TO_TICKS(ENV_INTERVAL_MS);
+  TickType_t last_wake = xTaskGetTickCount();
+  for(;;){
+    const env_reading reading{read_humidity(), read_roomtemp(), read_voltage()};
+    xQueueOverwrite(env, &reading);
+    vTaskDelayUntil(&last_wake, interval);
   }
 }
 
@@ -351,7 +490,57 @@ void print_csv_row(const packet &p, float ambient, float humidity, float voltage
   }
 }
 
-void cloud_send(void *param){
+// Store-and-forward backlog (cloud_task only). Snapshots are queued with `alive`
+// already resolved, then uploaded oldest first; the server ignores duplicates
+// (same cluster_id + timestamp), so a retried upload is harmless.
+telemetry backlog[BACKLOG_SIZE];
+size_t backlog_head = 0, backlog_count = 0;
+uint32_t backlog_dropped = 0;
+
+void backlog_push(const telemetry &snapshot){
+  if(backlog_count == BACKLOG_SIZE){
+    backlog_head = (backlog_head + 1) % BACKLOG_SIZE;  // full: drop the oldest
+    --backlog_count;
+    ++backlog_dropped;
+  }
+  backlog[(backlog_head + backlog_count) % BACKLOG_SIZE] = snapshot;
+  ++backlog_count;
+}
+
+void build_payload(const telemetry &pkg, const char *timestamp, String &json){
+  JsonDocument doc;
+  doc["cluster_id"] = pkg.cluster_id;
+  doc["timestamp"] = timestamp;
+  doc["node_count"] = pkg.node_count;
+  doc["humidity"] = pkg.humidity;
+  doc["room_temperature"] = pkg.room_temperature;
+  doc["voltage"] = pkg.voltage;
+  JsonArray array = doc["readings"].to<JsonArray>();
+  for(uint32_t i=0;i<pkg.node_count;i++){
+    JsonObject item = array.add<JsonObject>();
+    const bool node_alive = pkg.alive[i];  // resolved when the snapshot was captured
+    item["id"] = pkg.readings[i].id;
+    item["alive"] = node_alive;
+    item["temperature"] = node_alive ? pkg.readings[i].temperature : NAN;
+    item["vibration"] = node_alive ? pkg.readings[i].vibration : NAN;
+    item["rpm"] = node_alive ? pkg.readings[i].rpm : NAN;
+    if(node_alive){
+      item["duty_cycle"] = pkg.readings[i].duty_cycle;
+      item["seq"] = pkg.readings[i].seq;
+    }
+    else{
+      item["duty_cycle"] = nullptr;
+    }
+    // Confirmed (debounced) class for the dashboard / Discord bot; omitted until known.
+    if(node_alive && pkg.cls[i] >= 0 && pkg.cls[i] < CLASS_COUNT){
+      item["cls"] = CLASS_NAMES[pkg.cls[i]];
+    }
+  }
+  serializeJson(doc, json);
+}
+
+// Low priority: HTTPS can block for seconds and must never delay the control loop.
+void cloud_task(void *param){
   telemetry pkg = {};
   char timestamp[28];
   // One TLS connection kept alive across uploads: a fresh client + handshake every
@@ -360,60 +549,91 @@ void cloud_send(void *param){
   tls.setCACert(ROOT_CA_PEM);
   HTTPClient http;
   http.setReuse(true);
+  bool cloud_ok = true;
   const TickType_t interval = pdMS_TO_TICKS(UPLOAD_INTERVAL_MS);
   TickType_t last_wake = xTaskGetTickCount();
   for(;;){
     while(xQueueReceive(uploads, &pkg, 0) == pdTRUE){}
     vTaskDelayUntil(&last_wake, interval);
-    if(!make_timestamp(pkg.received_at, timestamp, sizeof(timestamp))){
+
+    // 1. Capture: resolve liveness now (not at upload time) and queue the snapshot.
+    if(xEventGroupGetBits(net_events) & TIME_SYNCED){
+      for(uint32_t i=0;i<pkg.node_count;i++){
+        pkg.alive[i] = pkg.alive[i] && (uint32_t)(millis() - pkg.last_seen[i]) < NODE_TIMEOUT_MS;
+      }
+      if(make_timestamp(pkg.received_at, timestamp, sizeof(timestamp))){
+        backlog_push(pkg);
+      }
+    }
+    else{
       status("Reading skipped: NTP clock not synchronized\n");
+    }
+
+    // 2. Forward: oldest first; stop at the first failure and keep the rest for later.
+    if(!(xEventGroupGetBits(net_events) & NET_UP)){
+      if(cloud_ok){
+        cloud_ok = false;
+        status("cloud down (no Wi-Fi): buffering\n");
+      }
       continue;
     }
-    JsonDocument doc;
-    doc["cluster_id"] = pkg.cluster_id;
-    doc["timestamp"] = timestamp;
-    doc["node_count"] = pkg.node_count;
-    doc["humidity"] = pkg.humidity;
-    doc["room_temperature"] = pkg.room_temperature;
-    doc["voltage"] = pkg.voltage;
-    JsonArray array = doc["readings"].to<JsonArray>();
-    for(uint32_t i=0;i<pkg.node_count;i++){
-      JsonObject item = array.add<JsonObject>();
-      bool node_alive = pkg.alive[i] && (uint32_t)(millis() - pkg.last_seen[i]) < NODE_TIMEOUT_MS;
-      item["id"] = pkg.readings[i].id;
-      item["alive"] = node_alive;
-      item["temperature"] = node_alive ? pkg.readings[i].temperature : NAN;
-      item["vibration"] = node_alive ? pkg.readings[i].vibration : NAN;
-      item["rpm"] = node_alive ? pkg.readings[i].rpm : NAN;
-      if(node_alive){
-        item["duty_cycle"] = pkg.readings[i].duty_cycle;
+    for(int sent = 0; sent < MAX_UPLOADS_PER_CYCLE && backlog_count > 0; ++sent){
+      const telemetry &oldest = backlog[backlog_head];
+      if(!make_timestamp(oldest.received_at, timestamp, sizeof(timestamp))){
+        backlog_head = (backlog_head + 1) % BACKLOG_SIZE;  // cannot be uploaded: discard
+        --backlog_count;
+        continue;
       }
-      else{
-        item["duty_cycle"] = nullptr;
+      String json;
+      build_payload(oldest, timestamp, json);
+      if(!http.begin(tls, "https://embedded.monasm.com/data")){
+        status("HTTP begin failed\n");
+        break;
+      }
+      http.setConnectTimeout(3000);
+      http.setTimeout(3000);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("Authorization", String("Bearer ") + GATEWAY_TOKEN);
+      status("Attempting upload at %lu ms (backlog %u)\n", millis(), (unsigned)backlog_count);
+      const int http_status = http.POST(json);
+      const bool delivered = http_status == 200 || http_status == 201;
+      if(delivered){
+        apply_overrides(http.getString());  // read before end(): the response lists active overrides
+      }
+      http.end();  // with setReuse(true) this keeps the connection open
+      if(http_status < 0){
+        tls.stop();  // broken connection: reconnect cleanly on the next upload
+      }
+      status("Upload status: %d\n", http_status);
+      status("Payload: %s\n", json.c_str());
+      // Invalid payload (422 etc.): a retry can never succeed. Auth/rate-limit errors are kept.
+      const bool rejected = http_status >= 400 && http_status < 500 && http_status != 401 &&
+        http_status != 403 && http_status != 408 && http_status != 429;
+      if(delivered || rejected){
+        backlog_head = (backlog_head + 1) % BACKLOG_SIZE;
+        --backlog_count;
+      }
+      if(rejected){
+        continue;
+      }
+      if(!delivered){
+        if(cloud_ok){
+          cloud_ok = false;
+          status("cloud down (status %d): buffering\n", http_status);
+        }
+        break;  // network error or server error: keep the snapshot, retry next cycle
+      }
+      if(!cloud_ok){
+        cloud_ok = true;
+        status("cloud back: flushing %u buffered snapshot(s)\n", (unsigned)backlog_count);
       }
     }
-    String json;
-    serializeJson(doc, json);
-    if(!http.begin(tls, "https://embedded.monasm.com/data")){
-      status("HTTP begin failed\n");
-      continue;
-    }
-    http.setConnectTimeout(3000);
-    http.setTimeout(3000);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Authorization", String("Bearer ") + GATEWAY_TOKEN);
-    status("Attempting upload at %lu ms\n", millis());
-    int http_status = http.POST(json);
-    http.end();  // with setReuse(true) this keeps the connection open
-    if(http_status < 0){
-      tls.stop();  // broken connection: reconnect cleanly on the next upload
-    }
-    status("Upload status: %d\n", http_status);
-    status("Payload: %s\n",json.c_str());
   }
 }
 
-void sensor_receive(void *param){
+// High priority: the closed loop (packet -> classify -> fan command) must not wait on
+// slow sensors or the network.
+void control_task(void *param){
   packet incoming;
   static uint32_t last_mock = 0;
   static unsigned sample_number = 0;
@@ -426,11 +646,16 @@ void sensor_receive(void *param){
     else{
       have_packet = xQueueReceive(readings, &incoming, pdMS_TO_TICKS(UPLOAD_INTERVAL_MS)) == pdTRUE;
     }
-    // Read the gateway's own sensors once per wake-up; every packet in this batch shares them.
-    latest.humidity = read_humidity();
-    latest.room_temperature = read_roomtemp();
-    latest.voltage = read_voltage();
+    // Latest gateway sensors from env_task (NaN until the first reading).
+    env_reading gateway_env{NAN, NAN, NAN};
+    xQueuePeek(env, &gateway_env, 0);
+    latest.humidity = gateway_env.humidity;
+    latest.room_temperature = gateway_env.room_temperature;
+    latest.voltage = gateway_env.voltage;
     auto record = [](const packet &p){
+      if(!MOCK && !accept_seq(p)){
+        return;  // retransmission of a packet already handled
+      }
       package(latest, p);
       int cls = -1;
       float confidence = 0.0f;
@@ -438,7 +663,10 @@ void sensor_receive(void *param){
         cls = -1;
       }
       if(!MOCK){
-        control(p, cls);
+        const int confirmed = control(p, cls);
+        if(p.id >= 1 && p.id <= SENSOR_COUNT){
+          latest.cls[p.id - 1] = confirmed;
+        }
       }
       if(CSV_LOG){
         print_csv_row(p, latest.room_temperature, latest.humidity, latest.voltage, cls, confidence);
@@ -453,6 +681,7 @@ void sensor_receive(void *param){
       for(uint32_t i=0;i<SENSOR_COUNT;i++){
         packet mock_reading = {
           i + 1,
+          static_cast<uint32_t>(sample_number),
           39.0f + offset * 0.4f + i,
           0.25f + offset * 0.02f,
           1100.0f + offset * 25.0f,
@@ -484,6 +713,7 @@ void setup(){
   latest.node_count = SENSOR_COUNT;
   for(uint32_t i=0;i<latest.node_count;i++){
     latest.readings[i].id = i + 1;
+    latest.cls[i] = -1;
   }
   WiFi.mode(WIFI_STA);
   // Keep the radio awake: modem sleep makes the gateway miss most ESP-NOW packets,
@@ -494,7 +724,9 @@ void setup(){
   status("Connecting to Wi-Fi\n");
   readings = xQueueCreate(16, sizeof(packet));
   uploads = xQueueCreate(1, sizeof(telemetry));
-  if(!readings || !uploads){
+  env = xQueueCreate(1, sizeof(env_reading));
+  net_events = xEventGroupCreate();
+  if(!readings || !uploads || !env || !net_events){
     status("Queue creation failed\n");
     return;
   }
@@ -518,8 +750,11 @@ void setup(){
   else{
     status("Mock mode: uploading dummy cluster readings\n");
   }
-  xTaskCreate(sensor_receive, "sensor_receive", 6144, nullptr, P_MEDIUM, &receive_task);
-  xTaskCreate(cloud_send, "cloud_send", 8192, nullptr, P_LOW, &upload_task);
+  // Priorities: control (closed loop) > env (slow local sensors) > cloud (blocking HTTPS).
+  // loop() is the Wi-Fi/NTP supervisor at priority 1 and signals cloud_task via net_events.
+  xTaskCreate(control_task, "control", 6144, nullptr, P_HIGH, &control_handle);
+  xTaskCreate(env_task, "env", 3072, nullptr, P_MEDIUM, &env_handle);
+  xTaskCreate(cloud_task, "cloud", 8192, nullptr, P_LOW, &cloud_handle);
 }
 
 // Health line every 10 s: falling heap = leak/fragmentation, stack near 0 = overflow risk.
@@ -532,12 +767,21 @@ void heartbeat(){
   status("cmd: queued=%lu send_err=%lu (%s) acked=%lu no_ack=%lu\n",
     (unsigned long)cmd_queued, (unsigned long)cmd_send_err, esp_err_to_name(cmd_last_err),
     (unsigned long)cmd_acked, (unsigned long)cmd_no_ack);
-  status("heap free=%u min=%u largest=%u | stack free: rx=%u up=%u | uptime=%lu\n",
+  for(size_t i=0;i<SENSOR_COUNT;i++){
+    if(rx_stats[i].seen){
+      status("rx node %u: seq=%lu unique=%lu dup=%lu missed=%lu\n", (unsigned)(i + 1),
+        (unsigned long)rx_stats[i].last, (unsigned long)rx_stats[i].unique,
+        (unsigned long)rx_stats[i].duplicates, (unsigned long)rx_stats[i].missed);
+    }
+  }
+  status("backlog=%u dropped=%lu | heap free=%u min=%u largest=%u | stack free: control=%u env=%u cloud=%u | uptime=%lu\n",
+    (unsigned)backlog_count, (unsigned long)backlog_dropped,
     static_cast<unsigned>(ESP.getFreeHeap()),
     static_cast<unsigned>(ESP.getMinFreeHeap()),
     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
-    receive_task ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(receive_task)) : 0u,
-    upload_task ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(upload_task)) : 0u,
+    control_handle ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(control_handle)) : 0u,
+    env_handle ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(env_handle)) : 0u,
+    cloud_handle ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(cloud_handle)) : 0u,
     millis());
 }
 
@@ -545,7 +789,13 @@ void loop(){
   static bool connected = false;
   static unsigned long last_reconnect = millis();
   heartbeat();
+  if(net_events && time(nullptr) > 1577836800){  // clock set by NTP (after 2020-01-01)
+    xEventGroupSetBits(net_events, TIME_SYNCED);
+  }
   if(WiFi.status() != WL_CONNECTED){
+    if(net_events){
+      xEventGroupClearBits(net_events, NET_UP);
+    }
     if(connected){
       connected = false;
       status("Wi-Fi disconnected; waiting to reconnect\n");
@@ -556,6 +806,9 @@ void loop(){
     }
     delay(250);
     return;
+  }
+  if(net_events){
+    xEventGroupSetBits(net_events, NET_UP);
   }
   if(!connected){
     connected = true;

@@ -20,6 +20,8 @@ constexpr float TACH_PULSES_PER_REV = 4.0f;  // per fan datasheet
 constexpr int VIBRATION_SAMPLES = 50;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;
 constexpr unsigned long GATEWAY_TIMEOUT_MS = 5000;  // no ESP-NOW ack for this long = offline
+constexpr uint8_t SEND_RETRIES = 2;        // resend a NACKed packet this many times (same seq)
+constexpr uint8_t HOP_AFTER_FAILURES = 3;  // consecutive failed sends before trying another channel
 
 // Local PI controller (fallback while the gateway is unreachable).
 // Error = temperature - setpoint, so a hotter component means a faster fan.
@@ -40,8 +42,10 @@ constexpr float KY028_FIXED_OHMS = 59280.0f;
 constexpr float KY028_NTC_OHMS_25C = 10000.0f;
 constexpr float KY028_NTC_BETA = 3950.0f;
 
+// Sensor -> gateway packet; must match gateway.ino.
 struct Packet {
   uint32_t id;
+  uint32_t seq;  // +1 per new reading; a retransmission repeats it
   float temperature;
   float vibration;  // mg
   float rpm;
@@ -63,6 +67,13 @@ volatile uint32_t pulse_count = 0;
 QueueHandle_t send_results = nullptr;
 bool radio_ready = false;
 bool send_pending = false;
+Packet last_packet{};          // the packet being delivered (retries resend it unchanged)
+uint32_t next_seq = 0;
+uint8_t retries_left = 0;
+bool retry_due = false;
+uint8_t consecutive_failures = 0;
+uint32_t send_attempts = 0;    // every esp_now_send call, retries included
+uint32_t send_acked = 0;       // MAC-level ACKs from the gateway
 bool i2c_ready = false;
 uint8_t mpu_address = 0;
 uint8_t channel = 1;
@@ -200,6 +211,30 @@ void onReceive(const esp_now_recv_info_t *, const uint8_t *data, int len){
   portEXIT_CRITICAL(&command_lock);
 }
 
+void tryNextChannel();
+
+// A send failed (NACK or esp_now_send error): retry the same packet, and only hop
+// channel after several failures in a row (a single lost ACK is not a channel problem).
+void sendFailed(){
+  if(++consecutive_failures >= HOP_AFTER_FAILURES){
+    consecutive_failures = 0;
+    tryNextChannel();
+  }
+  if(retries_left > 0){
+    --retries_left;
+    retry_due = true;
+  }
+}
+
+void transmit(){
+  ++send_attempts;
+  send_pending = esp_now_send(GATEWAY_MAC,
+    reinterpret_cast<const uint8_t *>(&last_packet), sizeof(last_packet)) == ESP_OK;
+  if(!send_pending){
+    sendFailed();
+  }
+}
+
 void tryNextChannel(){
   for(uint8_t attempt = first_channel; attempt <= last_channel; ++attempt){
     channel = channel >= last_channel ? first_channel : channel + 1;
@@ -255,6 +290,9 @@ void loop(){
   if(send_pending && xQueueReceive(send_results, &status, 0) == pdTRUE){
     send_pending = false;
     if(status == ESP_NOW_SEND_SUCCESS){
+      ++send_acked;
+      consecutive_failures = 0;
+      retries_left = 0;
       last_ack = millis();
       if(!gateway_online){
         gateway_online = true;
@@ -262,8 +300,12 @@ void loop(){
       }
     }
     else{
-      tryNextChannel();
+      sendFailed();
     }
+  }
+  if(retry_due && radio_ready && !send_pending){
+    retry_due = false;
+    transmit();
   }
   if(gateway_online && millis() - last_ack >= GATEWAY_TIMEOUT_MS){
     gateway_online = false;
@@ -310,18 +352,25 @@ void loop(){
     setDutyPercent(pidStep(temperature, elapsed / 1000.0f));
   }
 
-  const Packet reading{NODE_ID, temperature, readVibration(),
+  const Packet reading{NODE_ID, ++next_seq, temperature, readVibration(),
     pulses * 60000.0f / (TACH_PULSES_PER_REV * elapsed),
     measured_duty_pct};
 // Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s\n",
-  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s | Mode %s\n",
+  Serial.printf("Temp %.2f C (AO %u mV) | Vibration %.1f mg | RPM %.0f | Duty %ld%% | Gateway %s | Mode %s | seq %lu | acked %lu/%lu\n",
     reading.temperature, static_cast<unsigned>(analogReadMilliVolts(TEMP_AO)), reading.vibration, reading.rpm, static_cast<long>(reading.duty_cycle),
-    gateway_online ? "online" : "offline", gateway_control ? "gateway" : "PID");
-  if(radio_ready && !send_pending){
-    send_pending = esp_now_send(GATEWAY_MAC,
-      reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == ESP_OK;
-    if(!send_pending){
-      tryNextChannel();
+    gateway_online ? "online" : "offline", gateway_control ? "gateway" : "PID",
+    static_cast<unsigned long>(reading.seq), static_cast<unsigned long>(send_acked),
+    static_cast<unsigned long>(send_attempts));
+  // A new reading replaces any packet still being retried.
+  last_packet = reading;
+  retries_left = SEND_RETRIES;
+  if(radio_ready){
+    if(send_pending){
+      retry_due = true;  // send as soon as the previous send's result arrives
+    }
+    else{
+      retry_due = false;
+      transmit();
     }
   }
 }
