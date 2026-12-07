@@ -31,10 +31,12 @@
 #define P_LOW 1
 
 uint8_t SENSOR_MAC[][6] = {
-  {0x80, 0xB5, 0x4E, 0xC3, 0x38, 0x8C},  // node 1 (index = NODE_ID - 1); from the sensor's "Sensor MAC:" boot line
-  {0x80, 0xB5, 0x4E, 0xC1, 0xAD, 0x04},
-// d4:05:92:e6:bb:ac
-  {0xD4, 0x05, 0x92, 0xE6, 0xBB, 0xAC},
+  // Index = NODE_ID - 1. Every node listed here is uploaded on every snapshot: a node
+  // that has not sent a packet within NODE_TIMEOUT_MS goes up as "alive":false with
+  // null readings, so the cloud always knows which nodes are offline.
+  {0x80, 0xB5, 0x4E, 0xC3, 0x38, 0x8C},  // node 1, from the sensor's "Sensor MAC:" boot line
+  {0x80, 0xB5, 0x4E, 0xC1, 0xAD, 0x04},  // node 2
+  {0xD4, 0x05, 0x92, 0xE6, 0xBB, 0xAC},  // node 3
 };
 
 constexpr uint32_t CLUSTER_ID = 1;
@@ -42,7 +44,7 @@ constexpr bool MOCK = false;
 // CSV training log: one row per received sensor packet; every other line starts with '#'.
 constexpr bool CSV_LOG = true;
 constexpr uint32_t CSV_HEADER_EVERY = 60;  // rows; the monitor usually attaches after boot
-constexpr uint32_t NODE_TIMEOUT_MS = 60000;
+constexpr uint32_t NODE_TIMEOUT_MS = 10000;
 
 // Fault classifier (model.h): 5 standardized features -> 5 class logits.
 constexpr int FEATURE_COUNT = 5;
@@ -60,6 +62,10 @@ constexpr int32_t PID = -1;
 constexpr int32_t CLASS_DUTY[CLASS_COUNT] = {PID /*normal*/, 0 /*imbalance*/, 100 /*overload*/, PID /*fan_stall*/, PID /*closed*/};
 constexpr bool CLASS_ALERT[CLASS_COUNT] = {false, false, false, true, true};
 constexpr int CONFIRM_COUNT = 3;  // identical predictions in a row before the command changes
+// Overload rule on top of the model: the component must be this much hotter than the room
+// (DHT11). Otherwise the room itself is hot, the fan cannot help, and it is treated as normal.
+constexpr float OVERLOAD_MIN_DELTA_C = 5.0f;
+constexpr int CLASS_NORMAL = 0, CLASS_OVERLOAD = 2;  // indices in CLASS_NAMES
 constexpr size_t TENSOR_ARENA_SIZE = 8 * 1024;
 constexpr uint32_t UPLOAD_INTERVAL_MS = 5000;
 constexpr uint32_t ENV_INTERVAL_MS = 2000;   // DHT11 cannot be read faster than every 2 s
@@ -103,6 +109,7 @@ typedef struct{
   bool alive[SENSOR_COUNT];
   int8_t cls[SENSOR_COUNT];  // confirmed (debounced) class index, -1 = none yet; uploaded as "cls"
   struct timeval received_at;
+  uint32_t snapshot_ms;  // millis() when control_task published this snapshot; liveness is judged here
   float humidity;
   float room_temperature;
   float voltage;
@@ -374,6 +381,32 @@ struct control_state{
 
 // Debounce the prediction, update the node's command on a confirmed change, and send it.
 // Sent after every packet so the sensor's 5 s command timeout doesn't expire.
+// Check a model "overload" against dT = component - room temperature. Returns the class to
+// act on: overload stays only if dT >= OVERLOAD_MIN_DELTA_C; without a room reading (NaN)
+// the model is trusted, which errs on the side of cooling.
+int check_overload(const packet &p, int cls, float room_c){
+  static bool rejecting[SENSOR_COUNT] = {};
+  if(p.id == 0 || p.id > SENSOR_COUNT){
+    return cls;
+  }
+  bool &logged = rejecting[p.id - 1];
+  if(cls != CLASS_OVERLOAD || isnan(room_c) || isnan(p.temperature)){
+    logged = false;
+    return cls;
+  }
+  const float delta = p.temperature - room_c;
+  if(delta >= OVERLOAD_MIN_DELTA_C){
+    logged = false;
+    return cls;
+  }
+  if(!logged){  // once per streak, so the CSV log stays readable
+    logged = true;
+    status("overload rejected node %u: dT=%.1f C < %.1f C (room %.1f C) -> normal\n",
+      (unsigned)p.id, delta, OVERLOAD_MIN_DELTA_C, room_c);
+  }
+  return CLASS_NORMAL;
+}
+
 // Returns the node's confirmed class (-1 = none yet), which is what gets uploaded as "cls".
 int control(const packet &p, int cls){
   static control_state state[SENSOR_COUNT];
@@ -556,11 +589,8 @@ void cloud_task(void *param){
     while(xQueueReceive(uploads, &pkg, 0) == pdTRUE){}
     vTaskDelayUntil(&last_wake, interval);
 
-    // 1. Capture: resolve liveness now (not at upload time) and queue the snapshot.
+    // 1. Capture: queue the snapshot (liveness was already decided by control_task).
     if(xEventGroupGetBits(net_events) & TIME_SYNCED){
-      for(uint32_t i=0;i<pkg.node_count;i++){
-        pkg.alive[i] = pkg.alive[i] && (uint32_t)(millis() - pkg.last_seen[i]) < NODE_TIMEOUT_MS;
-      }
       if(make_timestamp(pkg.received_at, timestamp, sizeof(timestamp))){
         backlog_push(pkg);
       }
@@ -663,7 +693,9 @@ void control_task(void *param){
         cls = -1;
       }
       if(!MOCK){
-        const int confirmed = control(p, cls);
+        // The CSV keeps the raw model output; the dT-checked class drives control and upload.
+        const int decided = cls >= 0 ? check_overload(p, cls, latest.room_temperature) : cls;
+        const int confirmed = control(p, decided);
         if(p.id >= 1 && p.id <= SENSOR_COUNT){
           latest.cls[p.id - 1] = confirmed;
         }
@@ -696,7 +728,16 @@ void control_task(void *param){
         record(incoming);
       }
     }
+    // Liveness: a node is alive while its last packet is younger than NODE_TIMEOUT_MS,
+    // decided here with the live clock, in the task that records the packets.
+    const uint32_t now_ms = millis();
+    for(uint32_t i=0;i<latest.node_count;i++){
+      if(latest.alive[i] && now_ms - latest.last_seen[i] >= NODE_TIMEOUT_MS){
+        latest.alive[i] = false;
+      }
+    }
     gettimeofday(&latest.received_at, nullptr);
+    latest.snapshot_ms = now_ms;
     xQueueOverwrite(uploads, &latest);
   }
 }
@@ -773,6 +814,10 @@ void heartbeat(){
         (unsigned long)rx_stats[i].last, (unsigned long)rx_stats[i].unique,
         (unsigned long)rx_stats[i].duplicates, (unsigned long)rx_stats[i].missed);
     }
+  }
+  for(size_t i=0;i<SENSOR_COUNT;i++){
+    status("node %u: alive=%d, last packet %lu ms ago\n", (unsigned)(i + 1), latest.alive[i] ? 1 : 0,
+      latest.last_seen[i] ? (unsigned long)(millis() - latest.last_seen[i]) : 0UL);
   }
   status("backlog=%u dropped=%lu | heap free=%u min=%u largest=%u | stack free: control=%u env=%u cloud=%u | uptime=%lu\n",
     (unsigned)backlog_count, (unsigned long)backlog_dropped,
