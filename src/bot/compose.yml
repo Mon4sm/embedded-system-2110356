@@ -1,0 +1,12 @@
+name: monasm-embedded-discord
+services:
+  bot:
+    image: monasm-embedded-discord:local
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.stat('/tmp/monasm-embedded-discord.poll').st_mtime < 30"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
